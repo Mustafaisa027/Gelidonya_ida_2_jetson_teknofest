@@ -21,3 +21,5 @@ __pycache__/
 *.swp
 *~
 =
+yolo_jetson/.venv/
+yolo_jetson/runs/
