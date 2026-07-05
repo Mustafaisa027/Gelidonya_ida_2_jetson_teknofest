@@ -28,6 +28,7 @@ setup(
         'obstacle_map_node = zed_obstacle_map.obstacle_map_node:main',
         'sector_avoidance_node = zed_obstacle_map.sector_avoidance_node:main',
         'pointcloud_filter_node = zed_obstacle_map.pointcloud_filter_node:main',
+        'obstacle_bridge_node = zed_obstacle_map.obstacle_bridge_node:main',
     ],
 },
 )
