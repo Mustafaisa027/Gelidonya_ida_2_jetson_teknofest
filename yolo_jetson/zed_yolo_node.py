@@ -3,6 +3,7 @@ import time
 import cv2
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
@@ -47,11 +48,16 @@ class ZedYoloNode(Node):
         self.frame_count = 0
         self.last_time = time.time()
 
+        # ZED image topic'i BEST_EFFORT (sensor) QoS ile yayinlar. Aboneligi de
+        # sensor QoS yapmazsak baglanti sessizce kurulmaz ve YOLO hic kare almaz
+        # -> Parkur-3 tespiti calismaz (ros2-robotics: qos-mismatch /
+        # default-qos-for-sensors). Dogrula:
+        #   ros2 topic info /zed/zed_node/rgb/color/rect/image --verbose
         self.image_sub = self.create_subscription(
             Image,
             self.image_topic,
             self.image_callback,
-            10
+            qos_profile_sensor_data
         )
 
         self.detection_pub = self.create_publisher(

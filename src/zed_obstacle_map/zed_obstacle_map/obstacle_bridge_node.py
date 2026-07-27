@@ -5,6 +5,8 @@ import rclpy
 from rclpy.node import Node
 
 from sensor_msgs.msg import LaserScan, PointCloud2
+from std_srvs.srv import SetBool
+from rclpy.qos import qos_profile_sensor_data
 
 
 class ObstacleBridgeNode(Node):
@@ -51,6 +53,12 @@ class ObstacleBridgeNode(Node):
         self.declare_parameter('frame_id', '')
         self.declare_parameter('print_debug', True)
 
+        # start_enabled: tek basina calistirildiginda True kalir (davranis
+        # degismez). mission_manager, Parkur-1'de bunu /obstacle_bridge/enable
+        # servisiyle False yapar; Parkur-2'de True yapar. Boylece BendyRuler
+        # sadece engelli parkurda beslenir.
+        self.declare_parameter('start_enabled', True)
+
         self.cloud_topic = self.get_parameter('cloud_topic').value
         self.scan_topic = self.get_parameter('scan_topic').value
         self.coordinate_mode = self.get_parameter('coordinate_mode').value
@@ -76,17 +84,29 @@ class ObstacleBridgeNode(Node):
         self.scan_time = float(self.get_parameter('scan_time').value)
         self.frame_id = self.get_parameter('frame_id').value
         self.print_debug = bool(self.get_parameter('print_debug').value)
+        self.enabled = bool(self.get_parameter('start_enabled').value)
+
+        # mission_manager bu servisle Parkur-2 disinda BendyRuler beslemesini keser.
+        self.enable_srv = self.create_service(
+            SetBool,
+            'obstacle_bridge/enable',
+            self.enable_callback
+        )
 
         self.fov_rad = math.radians(self.fov_deg)
         self.angle_min_edge = -0.5 * self.fov_rad
         self.angle_max_edge = 0.5 * self.fov_rad
         self.sector_width = self.fov_rad / float(self.sector_count)
 
+        # ZED point cloud'u BEST_EFFORT (sensor) QoS ile yayinlar. Aboneligi
+        # de sensor QoS yapmazsak baglanti sessizce kurulmaz ve BendyRuler'a
+        # veri gitmez (ros2-robotics skill: qos-mismatch). Dogrula:
+        #   ros2 topic info /zed/zed_node/point_cloud/cloud_registered --verbose
         self.cloud_sub = self.create_subscription(
             PointCloud2,
             self.cloud_topic,
             self.cloud_callback,
-            10
+            qos_profile_sensor_data
         )
 
         self.scan_pub = self.create_publisher(
@@ -162,7 +182,18 @@ class ObstacleBridgeNode(Node):
         index = int((len(values) - 1) * ratio)
         return values[index]
 
+    def enable_callback(self, request, response):
+        self.enabled = bool(request.data)
+        response.success = True
+        response.message = f'obstacle_bridge enabled={self.enabled}'
+        self.get_logger().info(response.message)
+        return response
+
     def cloud_callback(self, msg):
+        # Parkur-2 disinda BendyRuler'a veri gonderme (mission_manager kontrolu).
+        if not self.enabled:
+            return
+
         sector_distances = [[] for _ in range(self.sector_count)]
         roi_total = 0
         fov_total = 0

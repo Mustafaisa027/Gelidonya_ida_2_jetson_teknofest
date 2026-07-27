@@ -3,6 +3,7 @@ import struct
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Float32MultiArray, String
@@ -131,11 +132,12 @@ class SectorAvoidanceNode(Node):
         # ROS2 SUBSCRIBER / PUBLISHER
         # ============================================================
 
+        # ZED BEST_EFFORT yayinlar -> sensor QoS (qos-mismatch onlenir)
         self.cloud_sub = self.create_subscription(
             PointCloud2,
             self.cloud_topic,
             self.cloud_callback,
-            10
+            qos_profile_sensor_data
         )
 
         self.sector_pub = self.create_publisher(

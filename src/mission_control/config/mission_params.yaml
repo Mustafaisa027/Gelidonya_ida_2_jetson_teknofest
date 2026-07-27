@@ -1,0 +1,84 @@
+# Gelidonya IDA gorev parametreleri.
+# Waypoint indeksleri 0-tabanlidir (MAVROS wp_seq).
+#   WP1..WP4 -> seq 0..3   (Parkur-1)
+#   WP5      -> seq 4       (Parkur-2 son nokta, Parkur-3 baslangici)
+
+mission_manager_node:
+  ros__parameters:
+    parkur1_last_wp: 3          # WP4'e ulasinca Parkur-2'ye gec
+    parkur2_last_wp: 4          # WP5'e ulasinca Parkur-3'e gec
+    require_target_color: true  # P3 icin hedef renk zorunlu
+    control_rate_hz: 5.0
+    auto_start_on_auto_mode: true   # AUTO + ARM = gorev basla
+    kamikaze_timeout_s: 90.0
+    # Ucus modu yonetimi (manager her parkurda modu ayarlar):
+    manage_flight_mode: true
+    parkur1_mode: "AUTO"        # yuklu waypoint gorevi
+    parkur2_mode: "AUTO"        # waypoint + gomulu BendyRuler engel kacinma
+    parkur3_mode: "GUIDED"      # hedef waypoint degil -> companion/kamikaze surer
+    emergency_mode: "HOLD"
+    mode_retry_period_s: 1.0    # mod dogrulanmazsa set_mode'u tekrar dene
+
+iha_color_receiver_node:
+  ros__parameters:
+    source_mode: "mavlink"      # mavlink | udp | both  (IHA renk MAVLink STATUSTEXT ile)
+    statustext_topic: "/mavros/statustext/recv"
+    udp_ip: "0.0.0.0"
+    udp_port: 5010
+    default_color: ""           # IHA'siz test icin "red"/"green"/"black"
+    republish_period_s: 1.0
+
+kamikaze_node:
+  ros__parameters:
+    # ZED2i HD720 modu: 1280x720. Baska cozunurluk kullanirsan guncelle.
+    # ZED2i yatay FOV ~110 derece (genis lens).
+    image_width: 1280
+    image_height: 720
+    hfov_deg: 110.0
+    center_tolerance_frac: 0.08
+    yaw_gain: 1.2
+    approach_speed: 1.0
+    terminal_speed: 2.5
+    impact_area_frac: 0.45
+    impact_frames: 3
+    min_conf: 0.35
+    lost_target_timeout_s: 2.0
+    # ONEMLI: parkur3_mode=GUIDED ise, aracin hedefe surmesi icin bu true olmali.
+    # GUIDED'de ArduPilot companion setpoint bekler; false ise arac sadece bekler.
+    # Kuru testte false birak, suda GUIDED denemesinde bilincli true yap.
+    send_velocity: false
+    require_parkur3: true
+
+mission_logger_node:
+  ros__parameters:
+    out_dir: "~/gelidonya_logs"
+    flush_period_s: 2.0
+    sectors_log_every: 10
+
+# Mevcut algilama dugumu (Parkur-2 BendyRuler beslemesi)
+# NOT: ZED2i ros2 wrapper topic on-eki launch'a gore /zed/zed_node ya da
+# /zed2i/zed_node olabilir. 'ros2 topic list' ile dogrulayip gerekiyorsa
+# cloud_topic/image_topic degerlerini guncelle.
+obstacle_bridge_node:
+  ros__parameters:
+    cloud_topic: "/zed/zed_node/point_cloud/cloud_registered"
+    scan_topic: "/mavros/obstacle/send"
+    coordinate_mode: "ros"
+    start_enabled: false        # mission_manager Parkur-2'de acar
+    max_range: 15.0
+    fov_deg: 100.0
+    sector_count: 40
+    # Orin Nano'da ZED+YOLO+cloud ayni anda kosar; her N. noktayi isle (CPU dususu).
+    point_stride: 2
+
+# YOLO tespit dugumu (Parkur-3)
+# Orin Nano: en iyi performans icin modeli TensorRT'ye (.engine) export edip
+# yuklemek onerilir. imgsz'i 416/512'ye dusurmek FPS'i artirir.
+zed_yolo_node:
+  ros__parameters:
+    image_topic: "/zed/zed_node/rgb/color/rect/image"
+    model_path: "/home/gelidonya_2/yolo_jetson/best.pt"
+    device: 0
+    conf: 0.35
+    imgsz: 640
+    process_every_n_frames: 2

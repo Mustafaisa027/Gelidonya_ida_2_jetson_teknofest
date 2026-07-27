@@ -2,6 +2,7 @@ import math
 import struct
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 
 from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import OccupancyGrid
@@ -40,11 +41,12 @@ class ZedObstacleMapNode(Node):
         self.width_cells = int(self.map_width_m / self.resolution)
         self.height_cells = int(self.map_height_m / self.resolution)
 
+        # ZED BEST_EFFORT yayinlar -> sensor QoS (qos-mismatch onlenir)
         self.sub = self.create_subscription(
             PointCloud2,
             self.cloud_topic,
             self.cloud_callback,
-            10
+            qos_profile_sensor_data
         )
 
         self.pub = self.create_publisher(
