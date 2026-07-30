@@ -9,7 +9,7 @@ set -e
 # --- AYARLA: kendi kurulumuna göre ---
 ROS_DISTRO_SETUP="/opt/ros/humble/setup.bash"
 WORKSPACE="/home/gelidonya_2/obstacle_map_ws"
-FCU_URL="serial:///dev/ttyACM0:921600"   # CUAV X7+ bağlantısı (USB/UART)
+FCU_URL="serial:///dev/ttyUSB0:921600"   # CUAV X7+ bağlantısı (USB/UART)
 export ROS_DOMAIN_ID=0
 # --------------------------------------
 

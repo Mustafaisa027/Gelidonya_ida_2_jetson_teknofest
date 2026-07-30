@@ -131,7 +131,7 @@ obstacle_bridge_node:
 zed_yolo_node:
   ros__parameters:
     image_topic: "/zed/zed_node/rgb/color/rect/image"
-    model_path: "/home/gelidonya_2/yolo_jetson/best.pt"
+    model_path: "/home/gelidonya_2/obstacle_map_ws/yolo_jetson/best2.pt"
     device: 0
     conf: 0.35
     imgsz: 640

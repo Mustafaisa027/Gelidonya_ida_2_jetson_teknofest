@@ -52,9 +52,13 @@ def generate_launch_description():
     args = [
         DeclareLaunchArgument(
             'fcu_url',
-            # Orin Nano'da CUAV X7+ genelde USB (/dev/ttyACM0) ya da UART
-            # (/dev/ttyTHS1). Kendi bağlantına göre değiştir.
-            default_value='serial:///dev/ttyACM0:921600',
+            # Jetson CUAV X7+ TELEM2 (SERIAL2, 921600) portuna bağlı.
+            # Cihaz adı bağlantı şekline göre değişir:
+            #   USB-TTL adaptör      -> /dev/ttyUSB0
+            #   Jetson 40-pin UART   -> /dev/ttyTHS1
+            #   FC'nin USB portu     -> /dev/ttyACM0  (TELEM2 değil, SERIAL0)
+            # Doğrula: ls -l /dev/ttyUSB* /dev/ttyTHS* /dev/serial/by-id/
+            default_value='serial:///dev/ttyUSB0:921600',
             description='MAVROS FCU bağlantısı (CUAV X7+)'
         ),
         DeclareLaunchArgument('use_zed', default_value='true'),
