@@ -80,7 +80,7 @@ class KamikazeNode(Node):
         self.declare_parameter('max_turn', 0.75)
 
         # --- ROS tarafi: soyut komut -> gercek hiz olcekleme ---
-        self.declare_parameter('max_speed_mps', 2.5)      # forward_command=1.0 karsiligi
+        self.declare_parameter('max_speed_mps', 2.0)      # forward_command=1.0 karsiligi
         self.declare_parameter('max_yaw_rate_radps', 1.0)  # turn_command=1.0 karsiligi
         self.declare_parameter('setpoint_rate_hz', 10.0)   # GUIDED surekli akis
         self.declare_parameter('send_velocity', False)     # GUVENLIK: varsayilan kapali

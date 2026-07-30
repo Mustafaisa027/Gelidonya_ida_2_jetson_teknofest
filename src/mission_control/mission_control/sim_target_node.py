@@ -27,7 +27,9 @@ from rclpy.node import Node
 from std_msgs.msg import String
 from std_srvs.srv import Trigger, SetBool
 
-from .common import Topics, COMMAND_QOS
+from mission_interfaces.msg import MissionState
+
+from .common import Topics, COMMAND_QOS, STATE_QOS
 
 
 class SimTargetNode(Node):
@@ -43,7 +45,12 @@ class SimTargetNode(Node):
         self.declare_parameter('rate_hz', 10.0)
         self.declare_parameter('approach_time_s', 12.0)   # temasa kadar sure
         self.declare_parameter('start_offset_frac', 0.30) # baslangic yanal sapma
-        self.declare_parameter('auto_start', True)
+        # Senaryo ne zaman baslasin?
+        #   start_on_parkur3=True (varsayilan): /mission/state PARKUR3 olunca.
+        #     Aksi halde senaryo kamikaze acilmadan bitip test bosa gider.
+        #   auto_start=True: dugum acilir acilmaz basla (izole hedef testi).
+        self.declare_parameter('start_on_parkur3', True)
+        self.declare_parameter('auto_start', False)
 
         self.target_class = str(self.get_parameter('target_class').value)
         self.distractor_class = str(self.get_parameter('distractor_class').value)
@@ -55,7 +62,13 @@ class SimTargetNode(Node):
         self.start_offset = float(self.get_parameter('start_offset_frac').value)
         self.running = bool(self.get_parameter('auto_start').value)
 
+        self.start_on_parkur3 = bool(self.get_parameter('start_on_parkur3').value)
+
         self.pub = self.create_publisher(String, Topics.YOLO_DETECTIONS, COMMAND_QOS)
+
+        if self.start_on_parkur3:
+            self.create_subscription(
+                MissionState, Topics.MISSION_STATE, self.on_mission_state, STATE_QOS)
 
         self.create_service(Trigger, '/sim_target/start', self.srv_start)
         self.create_service(Trigger, '/sim_target/reset', self.srv_reset)
@@ -73,6 +86,14 @@ class SimTargetNode(Node):
         )
 
     # ------------------------------------------------------------------
+    def on_mission_state(self, msg: MissionState):
+        """PARKUR3'e girilince senaryoyu basa alip baslat."""
+        if msg.state == MissionState.STATE_PARKUR3 and not self.running:
+            self.t = 0.0
+            self.visible = True
+            self.running = True
+            self.get_logger().info('PARKUR3 algilandi -> sahte hedef akisi basladi')
+
     def srv_start(self, request, response):
         self.running = True
         self.t = 0.0

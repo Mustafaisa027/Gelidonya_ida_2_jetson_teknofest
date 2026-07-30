@@ -78,7 +78,7 @@ def generate_launch_description():
         parameters=[{
             'require_target_color': True,
             'kamikaze_timeout_s': 60.0,
-            'p2_arrival_radius_m': 3.0,
+            'p2_arrival_radius_m': 2.5,
         }],
     )
 
