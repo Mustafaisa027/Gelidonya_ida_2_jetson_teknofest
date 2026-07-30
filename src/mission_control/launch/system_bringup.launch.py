@@ -90,9 +90,13 @@ def generate_launch_description():
     #    Node olarak çalıştırılıyor; plugin allowlist gerekiyorsa mavros
     #    apm_pluginlists.yaml / apm_config.yaml parametre olarak eklenebilir.
     # ------------------------------------------------------------------
+    # DIKKAT: mavros_node bir CONTAINER'dir; icinde 'mavros_router' ve 'mavros'
+    # (UAS) dugumlerini kendisi olusturur. Disaridan name= / namespace= vermek
+    # bu isimlendirmeyi bozar ve dugum hic ayaga kalkmaz (topic'ler gorunur
+    # ama yayinci yoktur -> 'ros2 topic echo' sonsuz bekler). Varsayilanlari
+    # birak: topic'ler zaten /mavros/... altinda olusur.
     mavros = Node(
-        package='mavros', executable='mavros_node', name='mavros',
-        namespace='mavros', output='screen',
+        package='mavros', executable='mavros_node', output='screen',
         parameters=[{
             'fcu_url': LaunchConfiguration('fcu_url'),
             'gcs_url': '',

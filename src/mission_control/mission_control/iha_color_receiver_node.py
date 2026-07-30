@@ -33,7 +33,7 @@ from rclpy.node import Node
 
 from mission_interfaces.msg import TargetColor
 
-from .common import Topics, COMMAND_QOS, STATE_QOS
+from .common import Topics, SENSOR_QOS, STATE_QOS
 
 # mavros_msgs Jetson'da mevcuttur; gelistirme makinesinde olmayabilir.
 try:
@@ -107,9 +107,13 @@ class IhaColorReceiverNode(Node):
         # MAVLINK: mavros STATUSTEXT'ini dinle
         if self.mavlink_enabled:
             if MAVROS_AVAILABLE:
+                # MAVROS STATUSTEXT'i BEST_EFFORT (sensor) QoS ile yayinlar.
+                # RELIABLE abone olursak baglanti kurulmaz ve IHA rengi HIC
+                # gelmez (ros2-robotics: qos-mismatch). MAVROS bunu acikca
+                # uyariyor: "requesting incompatible QoS. No messages sent."
                 self.create_subscription(
                     StatusText, self.statustext_topic,
-                    self.on_statustext, COMMAND_QOS
+                    self.on_statustext, SENSOR_QOS
                 )
                 self.get_logger().info(
                     f'MAVLink renk dinleniyor: {self.statustext_topic}'
