@@ -54,7 +54,7 @@ def generate_launch_description():
             'fcu_url',
             # Orin Nano'da CUAV X7+ genelde USB (/dev/ttyACM0) ya da UART
             # (/dev/ttyTHS1). Kendi bağlantına göre değiştir.
-            default_value='serial:///dev/ttyACM0:115200',
+            default_value='serial:///dev/ttyACM0:921600',
             description='MAVROS FCU bağlantısı (CUAV X7+)'
         ),
         DeclareLaunchArgument('use_zed', default_value='true'),
