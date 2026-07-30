@@ -20,8 +20,7 @@ mission_manager_node:
     mode_retry_period_s: 1.0    # mod dogrulanmazsa set_mode'u tekrar dene
     # Parkur-2 GUIDED navigasyonu:
     p2_send_guided_target: true # WP5'i hedef olarak yayinla
-    p2_target_rate_hz: 2.0
-    p2_arrival_radius_m: 3.0    # WP5'e bu mesafede varilmis sayilir -> P3
+    p2_arrival_radius_m: 2.5    # WP5'e bu mesafede varilmis sayilir -> P3
     p2_target_alt: 0.0          # deniz araci
 
 iha_color_receiver_node:
@@ -48,7 +47,7 @@ kamikaze_node:
     max_turn: 0.75
 
     # --- Soyut komut -> gercek hiz olcekleme ---
-    max_speed_mps: 2.5          # forward_command=1.0 karsiligi
+    max_speed_mps: 2.0          # forward_command=1.0 karsiligi
     max_yaw_rate_radps: 1.0     # turn_command=1.0 karsiligi
     setpoint_rate_hz: 10.0      # GUIDED surekli komut ister
 

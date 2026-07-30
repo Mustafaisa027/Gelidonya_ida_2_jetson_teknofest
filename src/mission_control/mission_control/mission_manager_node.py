@@ -118,8 +118,7 @@ class MissionManagerNode(Node):
         # kacar. Yani manevra/motor kontrolu ArduPilot'ta kalir, biz sadece
         # "nereye gidilecek" bilgisini veririz.
         self.declare_parameter('p2_send_guided_target', True)
-        self.declare_parameter('p2_target_rate_hz', 2.0)     # hedef yenileme
-        self.declare_parameter('p2_arrival_radius_m', 3.0)   # WP5'e varis yaricapi
+        self.declare_parameter('p2_arrival_radius_m', 2.5)   # WP5'e varis yaricapi
         self.declare_parameter('p2_target_alt', 0.0)         # deniz araci: 0
 
         self.parkur1_last_wp = int(self.get_parameter('parkur1_last_wp').value)
@@ -137,7 +136,6 @@ class MissionManagerNode(Node):
         self.mode_retry_period = float(self.get_parameter('mode_retry_period_s').value)
 
         self.p2_send_target = bool(self.get_parameter('p2_send_guided_target').value)
-        self.p2_target_rate = float(self.get_parameter('p2_target_rate_hz').value)
         self.p2_arrival_radius = float(self.get_parameter('p2_arrival_radius_m').value)
         self.p2_target_alt = float(self.get_parameter('p2_target_alt').value)
 
