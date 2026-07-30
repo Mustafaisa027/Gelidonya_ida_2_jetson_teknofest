@@ -33,23 +33,36 @@ iha_color_receiver_node:
     default_color: ""           # IHA'siz test icin "red"/"green"/"black"
     republish_period_s: 1.0
 
+# Hedefleme mantigi: kamikaze_color_controller.py (ROS'tan bagimsiz cekirdek).
+# Bu dugum onun ROS sarmalayicisidir.
 kamikaze_node:
   ros__parameters:
-    # ZED2i HD720 modu: 1280x720. Baska cozunurluk kullanirsan guncelle.
-    # ZED2i yatay FOV ~110 derece (genis lens).
+    # ZED2i HD720: 1280x720. Baska cozunurluk kullanirsan guncelle.
     image_width: 1280
     image_height: 720
-    hfov_deg: 110.0
-    center_tolerance_frac: 0.08
-    yaw_gain: 1.2
-    approach_speed: 1.0
-    terminal_speed: 2.5
-    impact_area_frac: 0.45
-    impact_frames: 3
-    min_conf: 0.35
+
+    # --- Kontrolcu ayarlari ---
+    min_conf: 0.55              # bunun altindaki tespitler yok sayilir
+    center_tolerance_frac: 0.06 # goruntu genisliginin %6'si merkez sayilir
+    turn_gain: 1.30
+    max_turn: 0.75
+
+    # --- Soyut komut -> gercek hiz olcekleme ---
+    max_speed_mps: 2.5          # forward_command=1.0 karsiligi
+    max_yaw_rate_radps: 1.0     # turn_command=1.0 karsiligi
+    setpoint_rate_hz: 10.0      # GUIDED surekli komut ister
+
+    # --- Temas / faz esikleri ---
+    terminal_area_frac: 0.25    # kutu bu orani gecince TERMINAL faz
+    impact_area_frac: 0.45      # bu orani gecince temas sayilir
+    impact_frames: 3            # ust uste kac kare
     lost_target_timeout_s: 2.0
+
+    # YOLO modelinin sinif adlari red/green/black degilse burada esle:
+    #   class_aliases: ["kirmizi_duba:red", "yesil_duba:green", "siyah_duba:black"]
+    class_aliases: [""]
+
     # ONEMLI: parkur3_mode=GUIDED ise, aracin hedefe surmesi icin bu true olmali.
-    # GUIDED'de ArduPilot companion setpoint bekler; false ise arac sadece bekler.
     # Kuru testte false birak, suda GUIDED denemesinde bilincli true yap.
     send_velocity: false
     require_parkur3: true
