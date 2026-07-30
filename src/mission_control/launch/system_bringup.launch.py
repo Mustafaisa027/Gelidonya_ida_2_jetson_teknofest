@@ -58,7 +58,7 @@ def generate_launch_description():
             #   Jetson 40-pin UART   -> /dev/ttyTHS1
             #   FC'nin USB portu     -> /dev/ttyACM0  (TELEM2 değil, SERIAL0)
             # Doğrula: ls -l /dev/ttyUSB* /dev/ttyTHS* /dev/serial/by-id/
-            default_value='serial:///dev/ttyUSB0:921600',
+            default_value='serial:///dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0:921600',
             description='MAVROS FCU bağlantısı (CUAV X7+)'
         ),
         DeclareLaunchArgument('use_zed', default_value='true'),
