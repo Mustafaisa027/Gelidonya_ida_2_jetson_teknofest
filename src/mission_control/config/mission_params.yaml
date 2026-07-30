@@ -13,11 +13,16 @@ mission_manager_node:
     kamikaze_timeout_s: 90.0
     # Ucus modu yonetimi (manager her parkurda modu ayarlar):
     manage_flight_mode: true
-    parkur1_mode: "AUTO"        # yuklu waypoint gorevi
-    parkur2_mode: "AUTO"        # waypoint + gomulu BendyRuler engel kacinma
-    parkur3_mode: "GUIDED"      # hedef waypoint degil -> companion/kamikaze surer
+    parkur1_mode: "AUTO"        # yuklu waypoint gorevi (WP1..WP4)
+    parkur2_mode: "GUIDED"      # Jetson WP5'i hedef verir, BendyRuler kacar
+    parkur3_mode: "GUIDED"      # kamikaze setpoint gonderir
     emergency_mode: "HOLD"
     mode_retry_period_s: 1.0    # mod dogrulanmazsa set_mode'u tekrar dene
+    # Parkur-2 GUIDED navigasyonu:
+    p2_send_guided_target: true # WP5'i hedef olarak yayinla
+    p2_target_rate_hz: 2.0
+    p2_arrival_radius_m: 3.0    # WP5'e bu mesafede varilmis sayilir -> P3
+    p2_target_alt: 0.0          # deniz araci
 
 iha_color_receiver_node:
   ros__parameters:
@@ -51,9 +56,39 @@ kamikaze_node:
 
 mission_logger_node:
   ros__parameters:
-    out_dir: "~/gelidonya_logs"
+    out_dir: "~/gelidonya_logs"     # dahili JSONL/analiz kaydi (teslim degil)
     flush_period_s: 2.0
     sectors_log_every: 10
+
+# --- SARTNAME VERI TESLIMI (3 dosya) ---
+# Dosya 2: arac telemetri CSV (min 1 Hz, header'li)
+telemetry_logger_node:
+  ros__parameters:
+    out_dir: "~/gelidonya_logs"
+    rate_hz: 5.0                    # sartname min 1 Hz
+    fsync_every: 25
+
+# Dosya 1: islenmis kamera mp4 (bbox + sinif + zaman etiketi)
+# Dosya 3: engel haritasi mp4 (zaman etiketli)
+video_recorder_node:
+  ros__parameters:
+    out_dir: "~/gelidonya_logs"
+    fps: 10.0                       # sartname min 1 Hz
+    record_camera: true
+    record_map: true
+    map_pixels: 480
+    queue_size: 30
+
+# Dosya 3'un kaynagi: OccupancyGrid uretir
+obstacle_map_node:
+  ros__parameters:
+    cloud_topic: "/zed/zed_node/point_cloud/cloud_registered"
+    map_frame: "zed_left_camera_frame"
+    map_width_m: 8.0
+    map_height_m: 8.0
+    resolution: 0.10
+    min_range: 0.30                 # obstacle_bridge ile ayni algilama araligi
+    max_range: 3.00
 
 # Mevcut algilama dugumu (Parkur-2 BendyRuler beslemesi)
 # NOT: ZED2i ros2 wrapper topic on-eki launch'a gore /zed/zed_node ya da
@@ -65,9 +100,16 @@ obstacle_bridge_node:
     scan_topic: "/mavros/obstacle/send"
     coordinate_mode: "ros"
     start_enabled: false        # mission_manager Parkur-2'de acar
-    max_range: 15.0
+    # Algilama araligi 0.30 - 3.00 m (Parkur-2 manevra mesafesi).
+    # Sektorlere bolunmus mesafeler OBSTACLE_DISTANCE olarak CUAV X7+'a gider;
+    # bos sektorler BendyRuler icin "guvenli yon" anlamina gelir.
+    min_forward: 0.30
+    max_range: 3.0
+    min_height: -0.20           # su yuzeyi/dalga yansimasi altta kalir
+    max_height: 2.00
     fov_deg: 100.0
-    sector_count: 40
+    sector_count: 40            # ~2.5 derece cozunurluk
+    percentile_ratio: 0.10      # tek gurultu noktasi sektoru bozmasin
     # Orin Nano'da ZED+YOLO+cloud ayni anda kosar; her N. noktayi isle (CPU dususu).
     point_stride: 2
 

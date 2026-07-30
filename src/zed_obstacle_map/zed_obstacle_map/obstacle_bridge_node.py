@@ -39,8 +39,14 @@ class ObstacleBridgeNode(Node):
         #   height  = -y
         self.declare_parameter('coordinate_mode', 'ros')
 
-        self.declare_parameter('min_forward', 0.40)
-        self.declare_parameter('max_range', 15.00)
+        # Algilama araligi: 0.30 - 3.00 m.
+        # Alt sinir ZED2i'nin guvenilir stereo derinlik baslangicina ve tekne
+        # burnunun goruse girmemesine gore; ust sinir Parkur-2'de dubalar arasi
+        # manevra mesafesine gore secildi. Daha uzagi BendyRuler'a bildirmek
+        # gereksiz erken kacisa ve parkur disina cikmaya yol acar.
+        self.declare_parameter('min_forward', 0.30)
+        self.declare_parameter('max_range', 3.00)
+        # Su yuzeyi filtresi: dalga/yansima noktalari alt sinirin altinda kalir.
         self.declare_parameter('min_height', -0.20)
         self.declare_parameter('max_height', 2.00)
 

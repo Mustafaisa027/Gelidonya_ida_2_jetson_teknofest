@@ -23,15 +23,33 @@ BOOT ──► READY ──► PARKUR1 ──► PARKUR2 ──► PARKUR3 ─�
 |--------|-----------|---------|---------|----------|
 | BAŞLA | AUTO+ARM | operatör güç verip AUTO'ya alıp arm eder → görev başlar | — | — |
 | PARKUR1 | **AUTO** | WP1→WP4 nokta takip (ArduPilot mission) | KAPALI | KAPALI |
-| PARKUR2 | **AUTO** | WP4→WP5, ~2 m'den engel görüp kaç | **AÇIK** (BendyRuler) | KAPALI |
+| PARKUR2 | **GUIDED** | Jetson WP5'i hedef verir, ArduPilot manevra yapar | **AÇIK** (BendyRuler) | KAPALI |
 | PARKUR3 | **GUIDED** | İHA renk + YOLO ile hedefe angajman (companion sürer) | KAPALI | **AÇIK** |
 | EMERGENCY | **HOLD** | acil durdurma | KAPALI | KAPALI |
 
 Uçuş modunu `mission_manager` her parkur geçişinde `/mavros/set_mode` ile kendisi
-ayarlar (`manage_flight_mode: true`). Başlangıç modu (AUTO) operatörden gelir;
-gerisi otomatik. Parkur-1/2 AUTO çünkü hedefler yüklü waypoint'ler; Parkur-3
-GUIDED çünkü hedef bir waypoint değil, İHA'nın seçtiği görsel hedef — companion
-setpoint gönderip üstüne sürer.
+ayarlar (`manage_flight_mode: true`) ve `/mavros/state` ile doğrular; tutmazsa
+saniyede bir yeniden dener. Başlangıç modu (AUTO) operatörden gelir.
+
+### Parkur-2 GUIDED navigasyonu — görev bölüşümü
+
+```
+Jetson (ne yapılacak)              CUAV X7+ / ArduPilot (nasıl yapılacak)
+─────────────────────              ──────────────────────────────────────
+ZED2i → point cloud                BendyRuler: OBSTACLE_DISTANCE'a göre
+  → filtre (0.30–3.00 m)             rotayı büker, engelden kaçar
+  → 40 sektör → LaserScan          Motor/dümen kontrolü, hız profili
+  → /mavros/obstacle/send          Hedefe seyir
+WP5 konumu → GUIDED hedefi
+  → /mavros/setpoint_position/global
+```
+
+Jetson **manevra yapmaz** — sadece "nereye gidilecek" (WP5) ve "nerede engel var"
+(sektör mesafeleri) bilgisini verir. Direksiyon ArduPilot'ta.
+
+WP5 konumu yüklü görevden okunur (`/mavros/mission/waypoints`). GUIDED'de
+`mission/reached` tetiklenmediği için varış, WP5'e olan haversine mesafesi
+`p2_arrival_radius_m` (3 m) altına düşünce algılanır.
 
 > **GUIDED bağımlılığı:** Parkur-3'te aracın hedefe sürmesi için `kamikaze_node`
 > `send_velocity: true` olmalı. GUIDED'de ArduPilot sürekli setpoint bekler;

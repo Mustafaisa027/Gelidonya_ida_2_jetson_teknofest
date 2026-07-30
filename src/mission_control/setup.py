@@ -27,10 +27,17 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            # Gorev dugumleri
             'mission_manager_node = mission_control.mission_manager_node:main',
             'kamikaze_node = mission_control.kamikaze_node:main',
             'iha_color_receiver_node = mission_control.iha_color_receiver_node:main',
+            # Veri teslimi (sartname Dosya 1/2/3)
             'mission_logger_node = mission_control.mission_logger_node:main',
+            'telemetry_logger_node = mission_control.telemetry_logger_node:main',
+            'video_recorder_node = mission_control.video_recorder_node:main',
+            # Test / simulasyon
+            'sim_mavros_node = mission_control.sim_mavros_node:main',
+            'sim_target_node = mission_control.sim_target_node:main',
         ],
     },
 )

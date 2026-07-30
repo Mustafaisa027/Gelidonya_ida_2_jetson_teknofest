@@ -102,6 +102,75 @@ ros2 launch mission_control mission_bringup.launch.py use_yolo:=false use_avoida
 
 ---
 
+## Aşama B2 — Simülatörle uçtan uca (donanımsız, EN DEĞERLİ TEST)
+
+`sim_mavros_node` sahte uçuş kontrolcüsü + kinematik tekne, `sim_target_node`
+sahte YOLO tespiti üretir. ZED, CUAV X7+ ve YOLO modeli **gerekmez**.
+
+- [ ] **B2-1. Parkur-1 (waypoint takibi)**
+  ```bash
+  ros2 launch mission_control test_parkur.launch.py parkur:=1
+  ```
+  Ayrı terminalde başlat:
+  ```bash
+  ros2 service call /sim/arm std_srvs/srv/SetBool "{data: true}"
+  ```
+  ```bash
+  ros2 topic echo /mission/state
+  ```
+  Beklenen: state READY→PARKUR1, `wp_seq` 0→3 sırayla ulaşılıyor, WP4'te
+  PARKUR2'ye geçiyor. Loglarda `[sim] WP1..WP4 ulasildi`.
+
+- [ ] **B2-2. Parkur-2 (GUIDED + WP5)**
+  ```bash
+  ros2 launch mission_control test_parkur.launch.py parkur:=2
+  ```
+  Beklenen: PARKUR2'ye geçince mod GUIDED oluyor (`[sim] mod -> GUIDED`),
+  manager `/mavros/setpoint_position/global`'a WP5 yayınlıyor, sim tekne
+  oraya gidiyor, `/mission/state` `info` alanında `d=..m` azalıyor,
+  3 m altına inince PARKUR3.
+  ```bash
+  ros2 topic echo /mavros/setpoint_position/global --once
+  ```
+
+- [ ] **B2-3. Parkur-3 (kamikaze angajman)**
+  ```bash
+  ros2 launch mission_control test_parkur.launch.py parkur:=3 target_color:=red
+  ```
+  ```bash
+  ros2 topic echo /kamikaze/status
+  ```
+  Beklenen: `target_locked: true`, faz SEARCH→APPROACH→TERMINAL→IMPACT,
+  ~12 sn'de `engaged: true`, mission state DONE.
+  **Ayrım testi:** sahte üretici yanlış renkte (yeşil) bir çapan hedef de
+  yayınlıyor — kamikaze onu seçmemeli, `bearing_deg` kırmızı hedefe göre olmalı.
+
+- [ ] **B2-4. Hedef kaybı emniyeti**
+  P3 koşarken hedefi gizle:
+  ```bash
+  ros2 service call /sim_target/visible std_srvs/srv/SetBool "{data: false}"
+  ```
+  Beklenen: `target_locked: false`, faz SEARCH, hız komutu sıfırlanıyor.
+
+- [ ] **B2-5. Tam görev zinciri**
+  ```bash
+  ros2 launch mission_control test_parkur.launch.py parkur:=all
+  ```
+  Beklenen: P1→P2→P3→DONE kesintisiz. `events_*.log` dosyasında tüm geçişler.
+
+- [ ] **B2-6. Teslim dosyaları üretiliyor mu**
+  ```bash
+  ls -lht ~/gelidonya_logs/ | head
+  ```
+  Beklenen: `telemetri_*.csv` var ve satırları doluyor.
+  ```bash
+  head -3 ~/gelidonya_logs/telemetri_*.csv
+  ```
+  Header + lat/lon/hız/heading dolu olmalı. (Video dosyaları için gerçek kamera
+  gerekir — Aşama C'de doğrulanır.)
+
+---
+
 ## Aşama C — Sensör testi (ZED takılı, FC hâlâ opsiyonel)
 
 ```bash
@@ -150,6 +219,17 @@ ros2 launch mission_control system_bringup.launch.py use_mavros:=false
   ```
   Telefonda kırmızı/yeşil/siyah görsel gösterip tespit metnini gör. FPS düşükse
   `imgsz: 416` + `process_every_n_frames` artır.
+  Model henüz hazır değilse bu maddeyi atla — `sim_target_node` yerine geçer.
+
+- [ ] **C7. Teslim videoları (Dosya 1 ve 3)**
+  ZED açıkken 30 sn kayıt alıp kapat (`Ctrl+C` ile düzgün kapat!):
+  ```bash
+  ls -lh ~/gelidonya_logs/*.mp4
+  ```
+  Her iki mp4 de 0 byte'tan büyük olmalı. Oynatıp kontrol et: kamera videosunda
+  bbox+sınıf+zaman etiketi, harita videosunda kırmızı engel hücreleri görünmeli.
+  FAIL (0 byte) → launch'ı `Ctrl+C` yerine `kill -9` ile kapatmışsındır; mp4
+  sonlandırılamaz. Detay: VERI_TESLIMI.md
 
 ---
 
@@ -181,11 +261,25 @@ ros2 launch mission_control system_bringup.launch.py fcu_url:=serial:///dev/ttyA
   Beklenen: `/mission/state` READY→PARKUR1. Loglarda "DURUM GECISI".
 
 - [ ] **D4. WP geçişiyle otomatik parkur değişimi**
-  Mission Planner'da WP'leri simüle et ya da `ros2 topic pub --once
-  /mavros/mission/reached mavros_msgs/msg/WaypointReached "{wp_seq: 3}"`.
-  Beklenen: PARKUR1→PARKUR2, bridge AÇIK. `{wp_seq: 4}` → PARKUR3 + FC modu
-  GUIDED'e geçiyor (Mission Planner HUD'da doğrula). Mod dönmüyorsa manager
-  1 sn'de bir yeniden dener (loglarda görünür).
+  Mission Planner'da WP'leri simüle et ya da:
+  ```bash
+  ros2 topic pub --once /mavros/mission/reached mavros_msgs/msg/WaypointReached "{wp_seq: 3}"
+  ```
+  Beklenen: PARKUR1→PARKUR2, bridge AÇIK, **FC modu GUIDED'e geçiyor**
+  (Mission Planner HUD'da doğrula), manager WP5'i hedef olarak yayınlamaya
+  başlıyor. Doğrula:
+  ```bash
+  ros2 topic echo /mavros/setpoint_position/global --once
+  ```
+  Araç WP5'e 3 m yaklaşınca PARKUR3'e geçmeli. Mod dönmüyorsa manager 1 sn'de
+  bir yeniden dener (loglarda `Ucus modu istendi -> GUIDED`).
+
+  ⚠️ WP5 konumu yüklü görevden okunur. Görev yüklü değilse logda
+  "WP5 konumu bilinmiyor" uyarısı çıkar ve GUIDED hedefi gönderilmez.
+  Kontrol:
+  ```bash
+  ros2 topic echo /mavros/mission/waypoints --once
+  ```
 
 - [ ] **D5. BendyRuler OA parametreleri FC'de ayarlı**
   Mission Planner → Full Parameter List: `OA_TYPE=1`, `PRX1_TYPE=2`,

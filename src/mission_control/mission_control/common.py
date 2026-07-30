@@ -27,6 +27,7 @@ class Topics:
     ZED_CLOUD = '/zed/zed_node/point_cloud/cloud_registered'
     ZED_IMAGE = '/zed/zed_node/rgb/color/rect/image'
     OBSTACLE_SEND = '/mavros/obstacle/send'   # BendyRuler beslemesi (LaserScan)
+    OBSTACLE_GRID = '/zed_obstacle_map/grid'  # OccupancyGrid (Dosya 3 kaynagi)
     AVOID_SECTORS = '/obstacle_avoidance/sectors'
     AVOID_DECISION = '/obstacle_avoidance/decision'
 
@@ -41,6 +42,8 @@ class Topics:
     MAVROS_WP_REACHED = '/mavros/mission/reached'
     MAVROS_GLOBAL_POS = '/mavros/global_position/global'
     MAVROS_SETPOINT_VEL = '/mavros/setpoint_velocity/cmd_vel_unstamped'
+    MAVROS_SETPOINT_GLOBAL = '/mavros/setpoint_position/global'  # GUIDED hedef (P2)
+    MAVROS_WAYPOINTS = '/mavros/mission/waypoints'  # yuklu gorev (WP5 konumu icin)
     MAVROS_STATUSTEXT = '/mavros/statustext/recv'   # IHA renk (MAVLink STATUSTEXT)
 
 

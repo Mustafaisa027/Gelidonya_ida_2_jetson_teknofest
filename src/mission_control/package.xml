@@ -13,6 +13,9 @@
   <depend>std_srvs</depend>
   <depend>sensor_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geographic_msgs</depend>
+  <depend>cv_bridge</depend>
   <depend>mission_interfaces</depend>
   <!-- mavros_msgs Jetson uzerinde runtime bagimliligidir; gelistirme
        makinesinde olmayabilir, dugumler yoklugunda graceful calisir. -->

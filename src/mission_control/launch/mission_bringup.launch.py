@@ -45,6 +45,10 @@ def generate_launch_description():
         'use_avoidance', default_value='true',
         description='obstacle_bridge (BendyRuler beslemesi) dugumunu baslat'
     )
+    use_recording = DeclareLaunchArgument(
+        'use_recording', default_value='true',
+        description='Sartname veri teslimi (Dosya 1/2/3) kayit dugumleri'
+    )
 
     params = LaunchConfiguration('params_file')
 
@@ -75,8 +79,26 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('use_yolo')),
     )
 
+    # --- Sartname veri teslimi (Dosya 1/2/3) ---
+    telemetry_logger = Node(   # Dosya 2: telemetri CSV
+        package='mission_control', executable='telemetry_logger_node',
+        name='telemetry_logger_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_recording')),
+    )
+    video_recorder = Node(     # Dosya 1: kamera mp4, Dosya 3: harita mp4
+        package='mission_control', executable='video_recorder_node',
+        name='video_recorder_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_recording')),
+    )
+    obstacle_map = Node(       # Dosya 3'un kaynagi (OccupancyGrid)
+        package='zed_obstacle_map', executable='obstacle_map_node',
+        name='obstacle_map_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_recording')),
+    )
+
     return LaunchDescription([
-        params_file, use_yolo, use_avoidance,
+        params_file, use_yolo, use_avoidance, use_recording,
         mission_manager, iha_color, kamikaze, logger,
         obstacle_bridge, yolo,
+        telemetry_logger, video_recorder, obstacle_map,
     ])

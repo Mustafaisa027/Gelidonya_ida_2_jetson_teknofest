@@ -11,11 +11,12 @@ AKIS
 ----
   BOOT      : MAVROS baglantisi + GPS + sensor bekle
   READY     : gorev yuklu, hedef renk atanmis, START (arm+AUTO) bekle
-  PARKUR1   : WP1..WP4 nokta takip. Engel kacinma KAPALI.
+  PARKUR1   : AUTO. WP1..WP4 nokta takip. Engel kacinma KAPALI.
               -> WP4'e (parkur1_last_wp) ulasilinca PARKUR2
-  PARKUR2   : WP4..WP5. Engel kacinma ACIK (obstacle_bridge -> BendyRuler).
-              Arac ~2 m'den engelleri gorup kacar.
-              -> WP5'e (parkur2_last_wp) ulasilinca PARKUR3
+  PARKUR2   : GUIDED. Jetson WP5'i hedef olarak yayinlar; ZED->obstacle_bridge
+              CUAV X7+'daki BendyRuler'i besler ve manevrayi ArduPilot yapar.
+              Arac 0.30-3.00 m araligindaki engellerden kacar.
+              -> WP5'e varilinca (mesafe esigi) PARKUR3
   PARKUR3   : kamikaze aktif. IHA renk + YOLO ile hedefe angajman.
               -> /kamikaze/status.engaged True olunca DONE
   DONE      : gorev tamam (baslangica donus manuel yapilir)
@@ -25,6 +26,8 @@ Bu dugum motoru DOGRUDAN surmez. Kacinmayi ArduPilot'un gomulu BendyRuler'ina
 birakir; sadece hangi alt-sistemin aktif oldugunu kontrol eder ve /mission/state
 yayinlar. Diger dugumler bu state'i dinleyip kendini aktif/pasif eder.
 """
+
+import math
 
 import rclpy
 from rclpy.node import Node
@@ -44,14 +47,30 @@ from .common import Topics, Services, SENSOR_QOS, COMMAND_QOS, STATE_QOS
 # MAVROS'a bagli otomatik gecis pasif kalir (test/debug icin SetParkur kullan).
 try:
     from mavros_msgs.msg import State as MavrosState
-    from mavros_msgs.msg import WaypointReached
+    from mavros_msgs.msg import WaypointReached, WaypointList
     from mavros_msgs.srv import SetMode
+    from sensor_msgs.msg import NavSatFix
+    from geographic_msgs.msg import GeoPoseStamped
     MAVROS_AVAILABLE = True
 except ImportError:  # pragma: no cover
     MavrosState = None
     WaypointReached = None
+    WaypointList = None
     SetMode = None
+    NavSatFix = None
+    GeoPoseStamped = None
     MAVROS_AVAILABLE = False
+
+
+def haversine_m(lat1, lon1, lat2, lon2):
+    """Iki cografi nokta arasi mesafe (metre). GUIDED'de WP5'e varisi olcer."""
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = (math.sin(dp / 2.0) ** 2 +
+         math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2)
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(a)))
 
 
 COLOR_NAMES = {
@@ -87,11 +106,21 @@ class MissionManagerNode(Node):
         #               hedef); companion/kamikaze setpoint gonderip ustune surer
         # EMERGENCY: HOLD (araci durdur)
         self.declare_parameter('parkur1_mode', 'AUTO')
-        self.declare_parameter('parkur2_mode', 'AUTO')
+        self.declare_parameter('parkur2_mode', 'GUIDED')
         self.declare_parameter('parkur3_mode', 'GUIDED')
         self.declare_parameter('emergency_mode', 'HOLD')
         self.declare_parameter('manage_flight_mode', True)  # False: sadece izle
         self.declare_parameter('mode_retry_period_s', 1.0)  # mod dogrulanmazsa tekrar
+
+        # Parkur-2 GUIDED navigasyonu:
+        # Jetson WP5'i hedef olarak surekli gonderir; CUAV X7+ uzerindeki
+        # BendyRuler (OA_TYPE=1) bu hedefe giderken ZED'den beslenen engellerden
+        # kacar. Yani manevra/motor kontrolu ArduPilot'ta kalir, biz sadece
+        # "nereye gidilecek" bilgisini veririz.
+        self.declare_parameter('p2_send_guided_target', True)
+        self.declare_parameter('p2_target_rate_hz', 2.0)     # hedef yenileme
+        self.declare_parameter('p2_arrival_radius_m', 3.0)   # WP5'e varis yaricapi
+        self.declare_parameter('p2_target_alt', 0.0)         # deniz araci: 0
 
         self.parkur1_last_wp = int(self.get_parameter('parkur1_last_wp').value)
         self.parkur2_last_wp = int(self.get_parameter('parkur2_last_wp').value)
@@ -106,6 +135,11 @@ class MissionManagerNode(Node):
         self.emergency_mode = str(self.get_parameter('emergency_mode').value)
         self.manage_flight_mode = bool(self.get_parameter('manage_flight_mode').value)
         self.mode_retry_period = float(self.get_parameter('mode_retry_period_s').value)
+
+        self.p2_send_target = bool(self.get_parameter('p2_send_guided_target').value)
+        self.p2_target_rate = float(self.get_parameter('p2_target_rate_hz').value)
+        self.p2_arrival_radius = float(self.get_parameter('p2_arrival_radius_m').value)
+        self.p2_target_alt = float(self.get_parameter('p2_target_alt').value)
 
         # ------------------------------------------------------------------
         # DURUM DEGISKENLERI
@@ -128,6 +162,12 @@ class MissionManagerNode(Node):
 
         self.emergency = False
 
+        # Parkur-2 GUIDED navigasyonu icin konum bilgisi
+        self.wp_targets = {}        # {seq: (lat, lon)} — yuklu gorevden
+        self.current_lat = None
+        self.current_lon = None
+        self.dist_to_wp5 = None
+
         # Callback gruplari: agir/uzun servis cagrilari kontrol dongusunu
         # bloklamasin (ros2-robotics skill: blocking-callback).
         self.cb_sensors = MutuallyExclusiveCallbackGroup()
@@ -139,6 +179,14 @@ class MissionManagerNode(Node):
         self.state_pub = self.create_publisher(
             MissionState, Topics.MISSION_STATE, STATE_QOS
         )
+
+        # Parkur-2 GUIDED hedefi (WP5). ArduPilot bu hedefe giderken
+        # BendyRuler ile engellerden kacar.
+        self.guided_target_pub = None
+        if MAVROS_AVAILABLE:
+            self.guided_target_pub = self.create_publisher(
+                GeoPoseStamped, Topics.MAVROS_SETPOINT_GLOBAL, COMMAND_QOS
+            )
 
         # ------------------------------------------------------------------
         # SUBSCRIBER
@@ -163,6 +211,17 @@ class MissionManagerNode(Node):
             )
             self.create_subscription(
                 WaypointReached, Topics.MAVROS_WP_REACHED, self.on_wp_reached, COMMAND_QOS,
+                callback_group=self.cb_sensors
+            )
+            # Yuklu gorev: WP5'in cografi konumunu buradan ogreniyoruz.
+            self.create_subscription(
+                WaypointList, Topics.MAVROS_WAYPOINTS, self.on_waypoints, STATE_QOS,
+                callback_group=self.cb_sensors
+            )
+            # Anlik konum: GUIDED'de WP5'e varisi mesafeyle tespit ediyoruz
+            # (mission/reached sadece AUTO gorevinde tetiklenir).
+            self.create_subscription(
+                NavSatFix, Topics.MAVROS_GLOBAL_POS, self.on_global_pos, SENSOR_QOS,
                 callback_group=self.cb_sensors
             )
         else:
@@ -237,6 +296,24 @@ class MissionManagerNode(Node):
     def on_wp_reached(self, msg):
         self.last_reached_wp = int(msg.wp_seq)
         self.get_logger().info(f'Waypoint ulasildi: seq={self.last_reached_wp}')
+
+    def on_waypoints(self, msg):
+        """Yuklu gorevden WP konumlarini al (Parkur-2 GUIDED hedefi icin)."""
+        targets = {}
+        for i, wp in enumerate(msg.waypoints):
+            # Sadece konum tasiyan komutlar (NAV_WAYPOINT vb.) anlamli
+            if wp.x_lat != 0.0 or wp.y_long != 0.0:
+                targets[i] = (wp.x_lat, wp.y_long)
+        if targets != self.wp_targets:
+            self.wp_targets = targets
+            self.get_logger().info(
+                f'Gorev alindi: {len(targets)} konumlu waypoint '
+                f'(WP{self.parkur2_last_wp + 1} = seq {self.parkur2_last_wp})'
+            )
+
+    def on_global_pos(self, msg):
+        self.current_lat = msg.latitude
+        self.current_lon = msg.longitude
 
     def on_target_color(self, msg: TargetColor):
         # Sartname 5.5.3.1: hedef bilgisi arac harekete BASLADIKTAN sonra
@@ -446,7 +523,8 @@ class MissionManagerNode(Node):
 
         elif self.state == MissionState.STATE_PARKUR2:
             self.current_wp = self.parkur2_last_wp
-            if self.last_reached_wp >= self.parkur2_last_wp:
+            self._parkur2_navigate()
+            if self._parkur2_arrived():
                 self._transition_to(MissionState.STATE_PARKUR3)
 
         elif self.state == MissionState.STATE_PARKUR3:
@@ -462,6 +540,58 @@ class MissionManagerNode(Node):
 
         self._publish_state()
 
+    # ======================================================================
+    # PARKUR-2 GUIDED NAVIGASYONU
+    # ======================================================================
+    def _parkur2_navigate(self):
+        """WP5'i GUIDED hedefi olarak yayinla.
+
+        Manevra ve motor kontrolu ArduPilot'ta kalir: BendyRuler bu hedefe
+        giderken ZED'den beslenen engellerden kacar. Biz sadece hedefi
+        tazeleriz (GUIDED surekli hedef ister).
+        """
+        if not self.p2_send_target or self.guided_target_pub is None:
+            return
+        target = self.wp_targets.get(self.parkur2_last_wp)
+        if target is None:
+            self.get_logger().warn(
+                f'WP{self.parkur2_last_wp + 1} konumu bilinmiyor '
+                f'(gorev yuklu mu?). GUIDED hedefi gonderilemiyor.',
+                throttle_duration_sec=5.0
+            )
+            return
+
+        lat, lon = target
+        msg = GeoPoseStamped()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = 'map'
+        msg.pose.position.latitude = float(lat)
+        msg.pose.position.longitude = float(lon)
+        msg.pose.position.altitude = float(self.p2_target_alt)
+        msg.pose.orientation.w = 1.0
+        self.guided_target_pub.publish(msg)
+
+    def _parkur2_arrived(self) -> bool:
+        """WP5'e varildi mi? GUIDED'de mission/reached tetiklenmez, mesafe olceriz."""
+        # AUTO'da kalmayi secen kurulumlar icin wp_reached de kabul edilir.
+        if self.last_reached_wp >= self.parkur2_last_wp:
+            return True
+
+        target = self.wp_targets.get(self.parkur2_last_wp)
+        if target is None or self.current_lat is None:
+            return False
+
+        self.dist_to_wp5 = haversine_m(
+            self.current_lat, self.current_lon, target[0], target[1]
+        )
+        if self.dist_to_wp5 <= self.p2_arrival_radius:
+            self.get_logger().info(
+                f'WP{self.parkur2_last_wp + 1} varis: {self.dist_to_wp5:.1f} m '
+                f'(esik {self.p2_arrival_radius:.1f} m)'
+            )
+            return True
+        return False
+
     def _publish_state(self):
         msg = MissionState()
         msg.header.stamp = self.get_clock().now().to_msg()
@@ -474,10 +604,16 @@ class MissionManagerNode(Node):
         msg.kamikaze_active = bool(self._kamikaze_desired)
         msg.armed = self.armed
         msg.flight_mode = self.flight_mode
+        dist_text = (
+            f' d={self.dist_to_wp5:.1f}m'
+            if (self.state == MissionState.STATE_PARKUR2 and
+                self.dist_to_wp5 is not None)
+            else ''
+        )
         msg.info = (
             f'{self._state_name(self.state)} '
             f'wp={self.current_wp}/{self.last_reached_wp} '
-            f'renk={COLOR_NAMES.get(self.target_color, "?")}'
+            f'renk={COLOR_NAMES.get(self.target_color, "?")}{dist_text}'
         )
         self.state_pub.publish(msg)
 
