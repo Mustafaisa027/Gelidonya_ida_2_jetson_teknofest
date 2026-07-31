@@ -95,6 +95,15 @@ def generate_launch_description():
         }],
     )
 
+    color_receiver = Node(
+        package='mission_control', executable='iha_color_receiver_node',
+        name='iha_color_receiver_node', output='screen',
+        parameters=[{
+            'source_mode': 'manual',
+            'default_color': target_color,
+        }],
+    )
+
     logger = Node(
         package='mission_control', executable='mission_logger_node',
         name='mission_logger_node', output='screen',
@@ -114,17 +123,6 @@ def generate_launch_description():
         condition=IfCondition(need_target),
     )
 
-    # Hedef rengini gorev baslamadan once ata (sartname: harekete
-    # baslamadan aktarilmali).
-    set_color = TimerAction(
-        period=3.0,
-        actions=[ExecuteProcess(
-            cmd=['ros2', 'service', 'call', '/mission/set_target_color',
-                 'mission_interfaces/srv/SetTargetColor', '{color: 1}'],
-            output='screen',
-        )],
-    )
-
     # Parkur-3 izole: sim'i dogrudan P3'e al
     jump_p3 = TimerAction(
         period=6.0,
@@ -138,6 +136,6 @@ def generate_launch_description():
 
     return LaunchDescription([
         parkur_arg, color_arg, auto_arm_arg,
-        sim_mavros, mission_manager, kamikaze, logger, telemetry,
-        sim_target, set_color, jump_p3,
+        sim_mavros, mission_manager, kamikaze, color_receiver, logger, telemetry,
+        sim_target, jump_p3,
     ])

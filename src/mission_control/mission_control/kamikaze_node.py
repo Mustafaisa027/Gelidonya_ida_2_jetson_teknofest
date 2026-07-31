@@ -194,7 +194,15 @@ class KamikazeNode(Node):
             self.get_logger().warn(f'Gecersiz renk kodu: {msg.color}')
 
     def on_mission_state(self, msg: MissionState):
+        was_in_parkur3 = self.in_parkur3
         self.in_parkur3 = (msg.state == MissionState.STATE_PARKUR3)
+        if was_in_parkur3 and not self.in_parkur3:
+            # P3'ten cikista eski bir hiz komutunun yeniden kullanilmasini
+            # engelle. Arac komut akisi kesilmeden once sifir setpoint alir.
+            self._last_twist = Twist()
+            self._last_seen_time = None
+            self._impact_counter = 0
+            self._publish_stop()
 
     def _active(self) -> bool:
         if not self.enabled:
