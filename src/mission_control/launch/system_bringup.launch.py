@@ -58,7 +58,7 @@ def generate_launch_description():
             #   Jetson 40-pin UART   -> /dev/ttyTHS1
             #   FC'nin USB portu     -> /dev/ttyACM0  (TELEM2 değil, SERIAL0)
             # Doğrula: ls -l /dev/ttyUSB* /dev/ttyTHS* /dev/serial/by-id/
-            default_value='serial:///dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0:921600',
+            default_value='serial:///dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0:115200',
             description='MAVROS FCU bağlantısı (CUAV X7+)'
         ),
         DeclareLaunchArgument('use_zed', default_value='true'),
@@ -103,6 +103,10 @@ def generate_launch_description():
             'tgt_system': 1,
             'tgt_component': 1,
             'fcu_protocol': 'v2.0',
+            # ArduPilot proximity verisini DISTANCE_SENSOR olarak geri yayinliyor;
+            # kullanmiyoruz ve plugin saniyede 3 hata basip gercek hatalari
+            # gizliyor ('DS: no mapping for sensor id'). Kapat.
+            'plugin_denylist': ['distance_sensor'],
         }],
         condition=IfCondition(LaunchConfiguration('use_mavros')),
     )

@@ -306,7 +306,7 @@ class MissionManagerNode(Node):
             self.wp_targets = targets
             self.get_logger().info(
                 f'Gorev alindi: {len(targets)} konumlu waypoint '
-                f'(WP{self.parkur2_last_wp + 1} = seq {self.parkur2_last_wp})'
+                f'(WP{self.parkur2_last_wp} = seq {self.parkur2_last_wp})'
             )
 
     def on_global_pos(self, msg):
@@ -553,7 +553,7 @@ class MissionManagerNode(Node):
         target = self.wp_targets.get(self.parkur2_last_wp)
         if target is None:
             self.get_logger().warn(
-                f'WP{self.parkur2_last_wp + 1} konumu bilinmiyor '
+                f'WP{self.parkur2_last_wp} konumu bilinmiyor '
                 f'(gorev yuklu mu?). GUIDED hedefi gonderilemiyor.',
                 throttle_duration_sec=5.0
             )
@@ -584,7 +584,7 @@ class MissionManagerNode(Node):
         )
         if self.dist_to_wp5 <= self.p2_arrival_radius:
             self.get_logger().info(
-                f'WP{self.parkur2_last_wp + 1} varis: {self.dist_to_wp5:.1f} m '
+                f'WP{self.parkur2_last_wp} varis: {self.dist_to_wp5:.1f} m '
                 f'(esik {self.p2_arrival_radius:.1f} m)'
             )
             return True

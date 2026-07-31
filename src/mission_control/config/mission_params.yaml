@@ -123,7 +123,7 @@ obstacle_bridge_node:
     sector_count: 40            # ~2.5 derece cozunurluk
     percentile_ratio: 0.10      # tek gurultu noktasi sektoru bozmasin
     # Orin Nano'da ZED+YOLO+cloud ayni anda kosar; her N. noktayi isle (CPU dususu).
-    point_stride: 2
+    point_stride: 3
 
 # YOLO tespit dugumu (Parkur-3)
 # Orin Nano: en iyi performans icin modeli TensorRT'ye (.engine) export edip
@@ -134,5 +134,5 @@ zed_yolo_node:
     model_path: "/home/gelidonya_2/obstacle_map_ws/yolo_jetson/best2.pt"
     device: 0
     conf: 0.35
-    imgsz: 640
+    imgsz: 416
     process_every_n_frames: 2
