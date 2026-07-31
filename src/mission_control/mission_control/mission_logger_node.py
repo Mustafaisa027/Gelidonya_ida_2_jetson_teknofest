@@ -62,7 +62,7 @@ class MissionLoggerNode(Node):
         self.declare_parameter('flush_period_s', 2.0)
         self.declare_parameter('sectors_log_every', 10)  # sektor mesaji seyreklestir
 
-        self.out_dir = str(self.get_parameter('out_dir').value)
+        self.out_dir = os.path.expanduser(str(self.get_parameter('out_dir').value))
         flush_period = float(self.get_parameter('flush_period_s').value)
         self.sectors_every = int(self.get_parameter('sectors_log_every').value)
 

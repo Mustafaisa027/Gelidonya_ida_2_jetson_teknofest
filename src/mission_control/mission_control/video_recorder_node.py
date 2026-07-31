@@ -133,7 +133,7 @@ class VideoRecorderNode(Node):
         self.declare_parameter('map_pixels', 480)    # harita videosu kenar uzunlugu
         self.declare_parameter('queue_size', 30)
 
-        self.out_dir = str(self.get_parameter('out_dir').value)
+        self.out_dir = os.path.expanduser(str(self.get_parameter('out_dir').value))
         self.fps = max(1.0, float(self.get_parameter('fps').value))
         record_camera = bool(self.get_parameter('record_camera').value)
         record_map = bool(self.get_parameter('record_map').value)

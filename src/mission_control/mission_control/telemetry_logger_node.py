@@ -89,7 +89,7 @@ class TelemetryLoggerNode(Node):
         self.declare_parameter('rate_hz', 5.0)      # sartname min 1 Hz
         self.declare_parameter('fsync_every', 25)   # her N satirda diske zorla
 
-        self.out_dir = str(self.get_parameter('out_dir').value)
+        self.out_dir = os.path.expanduser(str(self.get_parameter('out_dir').value))
         rate_hz = max(1.0, float(self.get_parameter('rate_hz').value))
         self.fsync_every = int(self.get_parameter('fsync_every').value)
 
