@@ -57,9 +57,13 @@ kamikaze_node:
     impact_frames: 3            # ust uste kac kare
     lost_target_timeout_s: 2.0
 
-    # YOLO modelinin sinif adlari red/green/black degilse burada esle:
-    #   class_aliases: ["kirmizi_duba:red", "yesil_duba:green", "siyah_duba:black"]
-    class_aliases: [""]
+    # YOLO modelinin sinif adlari kontrolcunun bekledigi red/green/black ile
+    # ESLESMIYOR. Model (best2.pt) su siniflari uretiyor:
+    #   0:'black buoy' 1:'green buoy' 2:'orange buoy' 3:'red buoy' 4:'yellow buoy'
+    # Esleme olmadan kamikaze hicbir hedefi secemez (Parkur-3 calismaz).
+    # NOT: 'orange buoy' = parkur kenar dubasi (RAL 2003),
+    #      'yellow buoy' = engel dubasi (RAL 1026). Hedef degiller, eslenmiyor.
+    class_aliases: ["black buoy:black", "green buoy:green", "red buoy:red"]
 
     # ONEMLI: parkur3_mode=GUIDED ise, aracin hedefe surmesi icin bu true olmali.
     # Kuru testte false birak, suda GUIDED denemesinde bilincli true yap.
