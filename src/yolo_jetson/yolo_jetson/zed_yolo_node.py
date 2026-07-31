@@ -46,6 +46,7 @@ class ZedYoloNode(Node):
         self.model = YOLO(self.model_path)
 
         self.frame_count = 0
+        self.processed_count = 0
         self.last_time = time.time()
 
         # ZED image topic'i BEST_EFFORT (sensor) QoS ile yayinlar. Aboneligi de
@@ -145,13 +146,20 @@ class ZedYoloNode(Node):
                 cv2.imshow('ZED YOLO', annotated)
                 cv2.waitKey(1)
 
+        # FPS: gercekten islenen kare sayisini say.
+        # Onceki hesap 'process_every_n_frames / dt' idi; dt ~1 sn oldugu icin
+        # sonuc her zaman ~2.0 cikiyordu ve gercek hizi olcmuyordu (TensorRT'ye
+        # gecince bile deger degismedi, hata boylece ortaya cikti).
+        self.processed_count += 1
         now = time.time()
         dt = now - self.last_time
         if dt > 1.0:
-            fps = self.process_every_n_frames / dt
+            fps = self.processed_count / dt
             self.get_logger().info(
-                f'YOLO running | detections: {len(detections_text)} | approx FPS: {fps:.2f}'
+                f'YOLO | tespit: {len(detections_text)} | '
+                f'islenen FPS: {fps:.1f} (kamera karesi ~{fps * self.process_every_n_frames:.1f})'
             )
+            self.processed_count = 0
             self.last_time = now
 
 
