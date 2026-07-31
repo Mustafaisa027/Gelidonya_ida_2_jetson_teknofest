@@ -207,7 +207,7 @@ class BlackboxNode(Node):
             try:
                 with open(path) as f:
                     temps.append(int(f.read().strip()) / 1000.0)
-            except (OSError, ValueError):
+            except (OSError, TypeError, ValueError):
                 continue
         if not temps:
             return

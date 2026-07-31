@@ -100,6 +100,7 @@ class MissionManagerNode(Node):
         self.declare_parameter('require_gps_before_start', False)
         self.declare_parameter('require_mission_before_start', False)
         self.declare_parameter('require_companion_nodes_before_start', False)
+        self.declare_parameter('enable_avoidance_during_prearm', False)
         self.declare_parameter(
             'required_companion_nodes',
             ['kamikaze_node', 'obstacle_bridge_node', 'zed_yolo_node']
@@ -140,6 +141,8 @@ class MissionManagerNode(Node):
             self.get_parameter('require_mission_before_start').value)
         self.require_companion_nodes = bool(
             self.get_parameter('require_companion_nodes_before_start').value)
+        self.enable_avoidance_during_prearm = bool(
+            self.get_parameter('enable_avoidance_during_prearm').value)
         self.required_companion_nodes = [
             str(name).lstrip('/')
             for name in self.get_parameter('required_companion_nodes').value
@@ -623,6 +626,15 @@ class MissionManagerNode(Node):
     def control_loop(self):
         if self.emergency and self.state != MissionState.STATE_EMERGENCY:
             self._transition_to(MissionState.STATE_EMERGENCY)
+
+        # PRX1_TYPE=MAVLink iken ArduPilot pre-arm kontrolu engel verisi ister.
+        # READY asamasinda akisi ac; ARM+AUTO ile P1'e gecince yeniden kapatilir.
+        if (self.enable_avoidance_during_prearm and
+                self.state in (
+                    MissionState.STATE_BOOT,
+                    MissionState.STATE_READY,
+                )):
+            self._set_avoidance(True)
 
         # Istenen ucus modu tutmadiysa yeniden dene (call_async gonder-unut).
         self._ensure_flight_mode()

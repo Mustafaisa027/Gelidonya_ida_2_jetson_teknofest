@@ -27,6 +27,11 @@ Mimari korunarak yapilan degisiklikler:
 8. Saha dokumani
    - CUAV X7 / ArduPilot parametre kontrolu, Fast DDS tani, ZED cerceve/frekans,
      TensorRT ve Jetson guc kontrol adimlari eklendi.
+9. Jetson manuel entegrasyon testi
+   - PRX1 MAVLink pre-arm kontrolu icin engel akisi BOOT/READY'de etkinlestirildi;
+     P1'e geciste tekrar kapatilir.
+   - Jetson thermal sysfs okuma hatasi kara kutuyu artik dusurmez.
+   - systemd baslangicinda ZED workspace ortami acikca yuklenir.
 
 Bilincli olarak yapilmayanlar:
 

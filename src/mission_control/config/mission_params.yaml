@@ -19,6 +19,9 @@ mission_manager_node:
     require_gps_before_start: true
     require_mission_before_start: true
     require_companion_nodes_before_start: true
+    # PRX1=MAVLink pre-arm kontrolunun veri gorebilmesi icin BOOT/READY'de
+    # obstacle stream acilir; ARM+AUTO ile P1'e gecince manager yeniden kapatir.
+    enable_avoidance_during_prearm: true
     required_companion_nodes:
       ["kamikaze_node", "obstacle_bridge_node", "zed_yolo_node"]
     # Ucus modu yonetimi (manager her parkurda modu ayarlar):
