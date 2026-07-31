@@ -64,6 +64,10 @@ def generate_launch_description():
         package='mission_control', executable='kamikaze_node',
         name='kamikaze_node', output='screen', parameters=[params],
     )
+    blackbox = Node(   # kara kutu: /rosout + FC mesajlari + saglik + ozet
+        package='mission_control', executable='blackbox_node',
+        name='blackbox_node', output='screen', parameters=[params],
+    )
     logger = Node(
         package='mission_control', executable='mission_logger_node',
         name='mission_logger_node', output='screen', parameters=[params],
@@ -98,7 +102,7 @@ def generate_launch_description():
 
     return LaunchDescription([
         params_file, use_yolo, use_avoidance, use_recording,
-        mission_manager, iha_color, kamikaze, logger,
+        mission_manager, iha_color, kamikaze, logger, blackbox,
         obstacle_bridge, yolo,
         telemetry_logger, video_recorder, obstacle_map,
     ])

@@ -140,3 +140,14 @@ zed_yolo_node:
     conf: 0.35
     imgsz: 416
     process_every_n_frames: 2
+
+# KARA KUTU: gorev sirasinda ekrana bakamayacagimiz icin terminalde
+# gorecegimiz her seyi diske yazar (/rosout, FC mesajlari, dugum cokmeleri,
+# Jetson sicakligi) ve gorev sonunda ozet uretir.
+blackbox_node:
+  ros__parameters:
+    out_dir: "~/gelidonya_logs"
+    flush_period_s: 2.0
+    health_period_s: 5.0
+    node_check_period_s: 3.0
+    min_level: 20               # 20=INFO (her sey), 30=WARN (sadece uyari+hata)
