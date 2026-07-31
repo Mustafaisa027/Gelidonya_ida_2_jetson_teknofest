@@ -14,6 +14,11 @@ ExecStart=/home/gelidonya_2/obstacle_map_ws/start_mission.sh
 Restart=on-failure
 RestartSec=5
 Environment=HOME=/home/gelidonya_2
+Environment=PYTHONUNBUFFERED=1
+Environment=ROS_DOMAIN_ID=0
+KillSignal=SIGINT
+TimeoutStopSec=20
+SuccessExitStatus=130 SIGINT
 # Çıktıyı journald'a yaz (journalctl ile izlenir)
 StandardOutput=journal
 StandardError=journal

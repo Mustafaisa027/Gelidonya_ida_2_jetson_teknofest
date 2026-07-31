@@ -97,6 +97,13 @@ class MissionManagerNode(Node):
         self.declare_parameter('control_rate_hz', 5.0)
         self.declare_parameter('auto_start_on_auto_mode', True)
         self.declare_parameter('kamikaze_timeout_s', 90.0)
+        self.declare_parameter('require_gps_before_start', False)
+        self.declare_parameter('require_mission_before_start', False)
+        self.declare_parameter('require_companion_nodes_before_start', False)
+        self.declare_parameter(
+            'required_companion_nodes',
+            ['kamikaze_node', 'obstacle_bridge_node', 'zed_yolo_node']
+        )
 
         # Ucus modu yonetimi. Baslangic: operator AUTO+ARM yapar -> gorev baslar.
         # Sonra mission_manager her parkur icin modu kendisi ayarlar:
@@ -127,6 +134,16 @@ class MissionManagerNode(Node):
         self.control_rate_hz = float(self.get_parameter('control_rate_hz').value)
         self.auto_start = bool(self.get_parameter('auto_start_on_auto_mode').value)
         self.kamikaze_timeout_s = float(self.get_parameter('kamikaze_timeout_s').value)
+        self.require_gps = bool(
+            self.get_parameter('require_gps_before_start').value)
+        self.require_mission = bool(
+            self.get_parameter('require_mission_before_start').value)
+        self.require_companion_nodes = bool(
+            self.get_parameter('require_companion_nodes_before_start').value)
+        self.required_companion_nodes = [
+            str(name).lstrip('/')
+            for name in self.get_parameter('required_companion_nodes').value
+        ]
 
         self.parkur1_mode = str(self.get_parameter('parkur1_mode').value)
         self.parkur2_mode = str(self.get_parameter('parkur2_mode').value)
@@ -164,6 +181,7 @@ class MissionManagerNode(Node):
         self.wp_targets = {}        # {seq: (lat, lon)} — yuklu gorevden
         self.current_lat = None
         self.current_lon = None
+        self.gps_valid = False
         self.dist_to_wp5 = None
 
         # Callback gruplari: agir/uzun servis cagrilari kontrol dongusunu
@@ -261,8 +279,14 @@ class MissionManagerNode(Node):
                 SetMode, '/mavros/set_mode', callback_group=self.cb_clients
             )
 
-        self._avoid_desired = None      # son gonderilen istek (idempotent)
+        self._avoid_desired = None      # istenen durum
+        self._avoid_applied = False     # servis tarafindan onaylanan durum
+        self._avoid_future = None
+        self._avoid_last_cmd_time = None
         self._kamikaze_desired = None
+        self._kamikaze_applied = False
+        self._kamikaze_future = None
+        self._kamikaze_last_cmd_time = None
         self._mode_desired = None       # istenen ucus modu (AUTO/GUIDED/HOLD)
         self._mode_last_cmd_time = None # son set_mode cagrisi zamani (retry icin)
 
@@ -312,6 +336,12 @@ class MissionManagerNode(Node):
     def on_global_pos(self, msg):
         self.current_lat = msg.latitude
         self.current_lon = msg.longitude
+        self.gps_valid = (
+            getattr(getattr(msg, 'status', None), 'status', 0) >= 0 and
+            math.isfinite(msg.latitude) and math.isfinite(msg.longitude) and
+            -90.0 <= msg.latitude <= 90.0 and
+            -180.0 <= msg.longitude <= 180.0
+        )
 
     def on_target_color(self, msg: TargetColor):
         # Sartname 5.5.3.1: hedef bilgisi arac harekete BASLADIKTAN sonra
@@ -379,28 +409,126 @@ class MissionManagerNode(Node):
     # ======================================================================
     def _set_avoidance(self, enable: bool):
         """obstacle_bridge yayinini ac/kapa (idempotent, non-blocking)."""
-        if self._avoid_desired == enable:
+        if self._avoid_desired != bool(enable):
+            self._avoid_last_cmd_time = None
+        self._avoid_desired = bool(enable)
+        self._ensure_avoidance()
+
+    def _ensure_avoidance(self):
+        if (self._avoid_desired is None or
+                self._avoid_applied == self._avoid_desired or
+                self._avoid_future is not None):
             return
-        self._avoid_desired = enable
+        now = self.get_clock().now()
+        if self._avoid_last_cmd_time is not None:
+            elapsed = (now - self._avoid_last_cmd_time).nanoseconds / 1e9
+            if elapsed < self.mode_retry_period:
+                return
         if not self.cli_avoid.service_is_ready():
-            self.get_logger().warn('obstacle_bridge/enable servisi hazir degil')
+            self.get_logger().warn(
+                'obstacle_bridge/enable servisi hazir degil; tekrar denenecek',
+                throttle_duration_sec=5.0
+            )
             return
         req = SetBool.Request()
-        req.data = enable
-        self.cli_avoid.call_async(req)  # sonucu bloklamadan bekleme
-        self.get_logger().info(f'Engel kacinma -> {"ACIK" if enable else "KAPALI"}')
+        requested = self._avoid_desired
+        req.data = requested
+        self._avoid_future = self.cli_avoid.call_async(req)
+        self._avoid_last_cmd_time = now
+        self._avoid_future.add_done_callback(
+            lambda future: self._on_avoidance_result(future, requested)
+        )
+
+    def _on_avoidance_result(self, future, requested):
+        self._avoid_future = None
+        try:
+            response = future.result()
+        except Exception as exc:
+            self.get_logger().error(
+                f'Engel kacinma servis hatasi: {exc}; tekrar denenecek')
+            return
+        if response is not None and response.success:
+            self._avoid_applied = requested
+            self.get_logger().info(
+                f'Engel kacinma -> {"ACIK" if requested else "KAPALI"}')
+        else:
+            detail = getattr(response, 'message', 'yanit yok')
+            self.get_logger().error(
+                f'Engel kacinma istegi reddedildi: {detail}; tekrar denenecek')
 
     def _set_kamikaze(self, enable: bool):
-        if self._kamikaze_desired == enable:
+        if self._kamikaze_desired != bool(enable):
+            self._kamikaze_last_cmd_time = None
+        self._kamikaze_desired = bool(enable)
+        self._ensure_kamikaze()
+
+    def _ensure_kamikaze(self):
+        if (self._kamikaze_desired is None or
+                self._kamikaze_applied == self._kamikaze_desired or
+                self._kamikaze_future is not None):
             return
-        self._kamikaze_desired = enable
+        now = self.get_clock().now()
+        if self._kamikaze_last_cmd_time is not None:
+            elapsed = (now - self._kamikaze_last_cmd_time).nanoseconds / 1e9
+            if elapsed < self.mode_retry_period:
+                return
         if not self.cli_kamikaze.service_is_ready():
-            self.get_logger().warn('kamikaze/enable servisi hazir degil')
+            self.get_logger().warn(
+                'kamikaze/enable servisi hazir degil; tekrar denenecek',
+                throttle_duration_sec=5.0
+            )
             return
         req = SetBool.Request()
-        req.data = enable
-        self.cli_kamikaze.call_async(req)
-        self.get_logger().info(f'Kamikaze -> {"ACIK" if enable else "KAPALI"}')
+        requested = self._kamikaze_desired
+        req.data = requested
+        self._kamikaze_future = self.cli_kamikaze.call_async(req)
+        self._kamikaze_last_cmd_time = now
+        self._kamikaze_future.add_done_callback(
+            lambda future: self._on_kamikaze_result(future, requested)
+        )
+
+    def _on_kamikaze_result(self, future, requested):
+        self._kamikaze_future = None
+        try:
+            response = future.result()
+        except Exception as exc:
+            self.get_logger().error(
+                f'Kamikaze servis hatasi: {exc}; tekrar denenecek')
+            return
+        if response is not None and response.success:
+            self._kamikaze_applied = requested
+            self.get_logger().info(
+                f'Kamikaze -> {"ACIK" if requested else "KAPALI"}')
+        else:
+            detail = getattr(response, 'message', 'yanit yok')
+            self.get_logger().error(
+                f'Kamikaze istegi reddedildi: {detail}; tekrar denenecek')
+
+    def _ensure_subsystems(self):
+        """Gec acilan veya gecici hata veren servisleri durum tutana kadar dene."""
+        self._ensure_avoidance()
+        self._ensure_kamikaze()
+
+    def _startup_missing(self):
+        """BOOT'tan cikmadan once zorunlu saglik kosullarini listele."""
+        missing = []
+        if MAVROS_AVAILABLE and not self.mavros_connected:
+            missing.append('MAVROS baglantisi')
+        if self.require_target_color and self.target_color == TargetColor.UNKNOWN:
+            missing.append('hedef renk')
+        if self.require_gps and not self.gps_valid:
+            missing.append('gecerli GPS')
+        if self.require_mission and self.parkur2_last_wp not in self.wp_targets:
+            missing.append(f'yuklu gorev/WP{self.parkur2_last_wp}')
+        if self.require_companion_nodes:
+            available = {name.lstrip('/') for name in self.get_node_names()}
+            absent = [
+                name for name in self.required_companion_nodes
+                if name not in available
+            ]
+            if absent:
+                missing.append('dugumler=' + ','.join(absent))
+        return missing
 
     def _set_mode(self, mode: str):
         """Istenen ucus modunu kaydet ve hemen komut gonder.
@@ -498,13 +626,17 @@ class MissionManagerNode(Node):
 
         # Istenen ucus modu tutmadiysa yeniden dene (call_async gonder-unut).
         self._ensure_flight_mode()
+        self._ensure_subsystems()
 
         if self.state == MissionState.STATE_BOOT:
-            ready = (self.mavros_connected or not MAVROS_AVAILABLE)
-            if self.require_target_color:
-                ready = ready and (self.target_color != TargetColor.UNKNOWN)
-            if ready:
+            missing = self._startup_missing()
+            if not missing:
                 self._transition_to(MissionState.STATE_READY)
+            else:
+                self.get_logger().warn(
+                    'BOOT bekliyor: ' + '; '.join(missing),
+                    throttle_duration_sec=5.0
+                )
 
         elif self.state == MissionState.STATE_READY:
             # START = arac arm + AUTO mod (sartname: baslat komutu YKI/RC'den).
@@ -598,8 +730,8 @@ class MissionManagerNode(Node):
         msg.parkur = self.parkur
         msg.current_wp = int(self.current_wp)
         msg.last_reached_wp = int(self.last_reached_wp)
-        msg.avoidance_active = bool(self._avoid_desired)
-        msg.kamikaze_active = bool(self._kamikaze_desired)
+        msg.avoidance_active = bool(self._avoid_applied)
+        msg.kamikaze_active = bool(self._kamikaze_applied)
         msg.armed = self.armed
         msg.flight_mode = self.flight_mode
         dist_text = (

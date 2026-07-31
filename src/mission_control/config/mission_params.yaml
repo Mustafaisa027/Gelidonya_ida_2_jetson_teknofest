@@ -14,6 +14,13 @@ mission_manager_node:
     control_rate_hz: 5.0
     auto_start_on_auto_mode: true   # AUTO + ARM = gorev basla
     kamikaze_timeout_s: 90.0
+    # Boot servisleri otomatik baslar; hareket ancak bu saglik kapilari
+    # tamamlanip operator/FC araci ARM+AUTO yaptiginda baslar.
+    require_gps_before_start: true
+    require_mission_before_start: true
+    require_companion_nodes_before_start: true
+    required_companion_nodes:
+      ["kamikaze_node", "obstacle_bridge_node", "zed_yolo_node"]
     # Ucus modu yonetimi (manager her parkurda modu ayarlar):
     manage_flight_mode: true
     parkur1_mode: "AUTO"        # yuklu waypoint gorevi (WP1..WP4)
@@ -143,6 +150,9 @@ zed_yolo_node:
     conf: 0.35
     imgsz: 416
     process_every_n_frames: 2
+    # Ayni dizinde best2.engine varsa onu kullan; yoksa .pt'ye guvenli don.
+    # Engine'i hedef Jetson/TensorRT surumunde olustur.
+    prefer_tensorrt: true
 
 # KARA KUTU: gorev sirasinda ekrana bakamayacagimiz icin terminalde
 # gorecegimiz her seyi diske yazar (/rosout, FC mesajlari, dugum cokmeleri,

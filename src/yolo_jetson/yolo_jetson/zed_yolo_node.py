@@ -1,3 +1,4 @@
+import os
 import time
 
 import cv2
@@ -30,6 +31,7 @@ class ZedYoloNode(Node):
         self.declare_parameter('publish_annotated', True)
         self.declare_parameter('show', False)
         self.declare_parameter('process_every_n_frames', 2)
+        self.declare_parameter('prefer_tensorrt', True)
 
         self.image_topic = self.get_parameter('image_topic').value
         self.model_path = self.get_parameter('model_path').value
@@ -41,6 +43,18 @@ class ZedYoloNode(Node):
         self.process_every_n_frames = int(
             self.get_parameter('process_every_n_frames').value
         )
+        self.prefer_tensorrt = bool(
+            self.get_parameter('prefer_tensorrt').value)
+
+        if self.prefer_tensorrt and self.model_path.lower().endswith('.pt'):
+            engine_path = os.path.splitext(self.model_path)[0] + '.engine'
+            if os.path.isfile(engine_path):
+                self.model_path = engine_path
+                self.get_logger().info(
+                    f'TensorRT motoru bulundu, bu model kullanilacak: {engine_path}')
+            else:
+                self.get_logger().warn(
+                    f'TensorRT motoru bulunamadi: {engine_path}; PyTorch ile devam')
 
         self.bridge = CvBridge()
         self.model = YOLO(self.model_path)

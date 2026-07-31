@@ -15,12 +15,12 @@ Sartname 5.5.3.1:
 Giris yollari (source_mode ile secilir):
   1) MAVLINK (varsayilan): IHA rengi MAVLink STATUSTEXT ile yollar; mavros bunu
      /mavros/statustext/recv (mavros_msgs/StatusText) olarak yayinlar. Metin
-     icinde renk anahtar kelimesi aranir (or. "COLOR:RED" veya sadece "red").
+     yalnizca tanimli protokol kabul edilir (or. "COLOR:RED").
   2) UDP: drone/yer istasyonu bir UDP paketiyle renk yollar.
      Payload ornekleri:  "red" | "green" | "black" | "1" | "2" | "3"  (opsiyonel: "red,0.92")
   3) Elle: 'default_color' parametresi ya da /mission/set_target_color servisi.
 
-source_mode: "mavlink" | "udp" | "both"
+source_mode: "mavlink" | "udp" | "both" | "manual"
 UDP dinleme ayri bir thread'de yapilir; ROS2 executor'unu bloklamaz
 (ros2-robotics skill: blocking-callback).
 """
@@ -34,6 +34,7 @@ from rclpy.node import Node
 from mission_interfaces.msg import TargetColor
 
 from .common import Topics, SENSOR_QOS, STATE_QOS
+from .color_protocol import parse_statustext_color_key
 
 # mavros_msgs Jetson'da mevcuttur; gelistirme makinesinde olmayabilir.
 try:
@@ -70,7 +71,8 @@ class IhaColorReceiverNode(Node):
     def __init__(self):
         super().__init__('iha_color_receiver_node')
 
-        self.declare_parameter('source_mode', 'mavlink')  # mavlink | udp | both
+        self.declare_parameter(
+            'source_mode', 'mavlink')  # mavlink | udp | both | manual
         self.declare_parameter('statustext_topic', Topics.MAVROS_STATUSTEXT)
         self.declare_parameter('udp_ip', '0.0.0.0')
         self.declare_parameter('udp_port', 5010)
@@ -78,6 +80,10 @@ class IhaColorReceiverNode(Node):
         self.declare_parameter('republish_period_s', 1.0)  # latch pekistirme
 
         self.source_mode = str(self.get_parameter('source_mode').value).strip().lower()
+        if self.source_mode not in ('mavlink', 'udp', 'both', 'manual'):
+            self.get_logger().warn(
+                f'Gecersiz source_mode={self.source_mode}; manual kullaniliyor')
+            self.source_mode = 'manual'
         self.statustext_topic = self.get_parameter('statustext_topic').value
         self.udp_ip = self.get_parameter('udp_ip').value
         self.udp_port = int(self.get_parameter('udp_port').value)
@@ -148,18 +154,15 @@ class IhaColorReceiverNode(Node):
 
     @staticmethod
     def _parse_color_from_text(text: str):
-        """Serbest metinde (STATUSTEXT) bilinen renk anahtar kelimesini bul.
+        """Yalnizca COLOR:<renk> / RENK:<renk> protokolunu kabul et.
 
-        Sadece harf-tabanli anahtarlar aranir; '1'/'2'/'3' gibi rakam anahtarlari
-        serbest metinde yanlis eslesir (or. koordinat/sayi), o yuzden atlanir.
+        STATUSTEXT serbest metindir. Alt-dize aramasi "green sensor ok" gibi
+        ilgisiz FC mesajlarini hedef rengi sanabilecegi icin kullanilmaz.
         """
         if not text:
             return None
-        low = text.lower()
-        for key, color in NAME_TO_COLOR.items():
-            if key.isalpha() and key in low:   # red, kirmizi, green, yesil, black, siyah
-                return color
-        return None
+        key = parse_statustext_color_key(text)
+        return NAME_TO_COLOR.get(key)
 
     def _start_udp(self):
         try:

@@ -186,9 +186,11 @@ class SimMavrosNode(Node):
             self.origin_lat, self.origin_lon,
             msg.pose.position.latitude, msg.pose.position.longitude)
         self.guided_target = (n, e)
+        self.guided_twist = None
 
     def on_guided_twist(self, msg: Twist):
         self.guided_twist = msg
+        self.guided_target = None
 
     # ==================================================================
     # KINEMATIK ADIM
