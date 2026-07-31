@@ -1,12 +1,12 @@
 # Gelidonya IDA gorev parametreleri.
 # Waypoint indeksleri 0-tabanlidir (MAVROS wp_seq).
-#   WP1..WP4 -> seq 0..3   (Parkur-1)
-#   WP5      -> seq 4       (Parkur-2 son nokta, Parkur-3 baslangici)
+#   item 0 = HOME (ArduPilot), WP1..WP4 -> seq 1..4  (Parkur-1)
+#   WP5      -> seq 5       (Parkur-2 son nokta, Parkur-3 baslangici)
 
 mission_manager_node:
   ros__parameters:
-    parkur1_last_wp: 3          # WP4'e ulasinca Parkur-2'ye gec
-    parkur2_last_wp: 4          # WP5'e ulasinca Parkur-3'e gec
+    parkur1_last_wp: 4          # WP4'e ulasinca Parkur-2'ye gec
+    parkur2_last_wp: 5          # WP5'e ulasinca Parkur-3'e gec
     require_target_color: true  # P3 icin hedef renk zorunlu
     control_rate_hz: 5.0
     auto_start_on_auto_mode: true   # AUTO + ARM = gorev basla

@@ -163,10 +163,14 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
-
-    node.destroy_node()
-    rclpy.shutdown()
-    cv2.destroyAllWindows()
+    finally:
+        node.destroy_node()
+        # rclpy.ok() kontrolu olmadan cift shutdown RCLError firlatir
+        # (ros2-robotics: no-shutdown-handler). Ctrl+C'de launch zaten
+        # context'i kapatiyor; guard olmadan dugum hata ile oluyordu.
+        if rclpy.ok():
+            rclpy.shutdown()
+        cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':

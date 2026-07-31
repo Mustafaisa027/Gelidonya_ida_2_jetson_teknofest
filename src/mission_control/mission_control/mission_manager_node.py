@@ -89,10 +89,10 @@ class MissionManagerNode(Node):
         # ------------------------------------------------------------------
         # PARAMETRELER
         # ------------------------------------------------------------------
-        # Waypoint indeksleri 0-tabanlidir (MAVROS wp_seq). Kullanici gorevi:
-        # ilk 4 nokta = seq 0..3, 5. nokta = seq 4.
-        self.declare_parameter('parkur1_last_wp', 3)   # WP4 (0-index)
-        self.declare_parameter('parkur2_last_wp', 4)   # WP5 (0-index)
+        # MAVROS wp_seq ArduPilot mission indeksidir (HOME dahil).
+        # ArduPilot item 0 = HOME. Gercek noktalar 1'den baslar:
+        self.declare_parameter('parkur1_last_wp', 4)   # WP4 (item0=HOME)
+        self.declare_parameter('parkur2_last_wp', 5)   # WP5 (item0=HOME)
         self.declare_parameter('require_target_color', True)  # P3 icin renk sart mi
         self.declare_parameter('control_rate_hz', 5.0)
         self.declare_parameter('auto_start_on_auto_mode', True)

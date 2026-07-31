@@ -228,13 +228,14 @@ class SimMavrosNode(Node):
         tn, te = self.waypoints[self.auto_wp_index]
         dist = self._move_toward(tn, te)
         if dist <= self.reach_radius:
-            seq = self.auto_wp_index
+            # ArduPilot'ta item 0 HOME oldugu icin gercek WP'ler 1'den baslar.
+            seq = self.auto_wp_index + 1
             if seq not in self.reached_seqs:
                 self.reached_seqs.add(seq)
                 msg = WaypointReached()
                 msg.wp_seq = seq
                 self.pub_reached.publish(msg)
-                self.get_logger().info(f'[sim] WP{seq + 1} ulasildi (seq={seq})')
+                self.get_logger().info(f'[sim] WP{seq} ulasildi (seq={seq})')
             self.auto_wp_index += 1
 
     def _step_guided(self):
@@ -257,8 +258,24 @@ class SimMavrosNode(Node):
     # YAYINLAR
     # ==================================================================
     def publish_waypoints(self):
+        """ArduPilot ile AYNI duzeni yayinla: item 0 = HOME, gercek noktalar 1..N.
+
+        Gercek FC'den okunan gorev boyle geliyor (WP: item #0 x:0 y:0 = HOME).
+        Sim de ayni olsun ki parkur1_last_wp/parkur2_last_wp degerleri hem
+        simulasyonda hem sahada ayni calissin.
+        """
         msg = WaypointList()
-        msg.current_seq = min(self.auto_wp_index, len(self.waypoints) - 1)
+        msg.current_seq = min(self.auto_wp_index + 1, len(self.waypoints))
+
+        home = Waypoint()
+        home.frame = 0              # GLOBAL
+        home.command = 16           # NAV_WAYPOINT
+        home.autocontinue = True
+        home.x_lat = 0.0            # ArduPilot HOME'u boyle bildiriyor
+        home.y_long = 0.0
+        home.z_alt = 0.0
+        msg.waypoints.append(home)
+
         for n, e in self.waypoints:
             lat, lon = meters_to_latlon(self.origin_lat, self.origin_lon, n, e)
             wp = Waypoint()
