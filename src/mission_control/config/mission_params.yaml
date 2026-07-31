@@ -7,7 +7,10 @@ mission_manager_node:
   ros__parameters:
     parkur1_last_wp: 4          # WP4'e ulasinca Parkur-2'ye gec
     parkur2_last_wp: 5          # WP5'e ulasinca Parkur-3'e gec
-    require_target_color: true  # P3 icin hedef renk zorunlu
+    # Renk SADECE Parkur-3 icin gerekli. true olursa renk gelmeden gorev hic
+    # baslamaz (BOOT'ta kalir) ve Parkur-1+2'nin 155 puani bastan kaybedilir.
+    # false: gorev renksiz de baslar; renk yoksa sadece P3 angajmani yapilmaz.
+    require_target_color: false
     control_rate_hz: 5.0
     auto_start_on_auto_mode: true   # AUTO + ARM = gorev basla
     kamikaze_timeout_s: 90.0
