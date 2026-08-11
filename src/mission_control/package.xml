@@ -17,6 +17,7 @@
   <depend>rcl_interfaces</depend>
   <depend>geographic_msgs</depend>
   <depend>cv_bridge</depend>
+  <depend>python3-numpy</depend>
   <depend>mission_interfaces</depend>
   <!-- mavros_msgs Jetson uzerinde runtime bagimliligidir; gelistirme
        makinesinde olmayabilir, dugumler yoklugunda graceful calisir. -->

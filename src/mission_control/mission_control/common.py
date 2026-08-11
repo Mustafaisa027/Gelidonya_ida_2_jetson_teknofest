@@ -26,6 +26,8 @@ class Topics:
     # Algilama (mevcut dugumler)
     ZED_CLOUD = '/zed/zed_node/point_cloud/cloud_registered'
     ZED_IMAGE = '/zed/zed_node/rgb/color/rect/image'
+    ZED_CAMERA_INFO = '/zed/zed_node/rgb/color/rect/camera_info'
+    SERVO8_STATUS = '/servo8/status'
     OBSTACLE_SEND = '/mavros/obstacle/send'   # BendyRuler beslemesi (LaserScan)
     OBSTACLE_GRID = '/zed_obstacle_map/grid'  # OccupancyGrid (Dosya 3 kaynagi)
     AVOID_SECTORS = '/obstacle_avoidance/sectors'

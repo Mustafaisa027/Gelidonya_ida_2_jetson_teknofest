@@ -31,6 +31,10 @@ setup(
             'mission_manager_node = mission_control.mission_manager_node:main',
             'kamikaze_node = mission_control.kamikaze_node:main',
             'iha_color_receiver_node = mission_control.iha_color_receiver_node:main',
+            'servo8_color_receiver_node = '
+            'mission_control.servo8_color_receiver_node:main',
+            'parkur3_guidance_node = '
+            'mission_control.parkur3_guidance_node:main',
             # Veri teslimi (sartname Dosya 1/2/3)
             'mission_logger_node = mission_control.mission_logger_node:main',
             'blackbox_node = mission_control.blackbox_node:main',

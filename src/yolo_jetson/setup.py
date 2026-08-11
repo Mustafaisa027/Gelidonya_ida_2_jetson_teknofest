@@ -17,7 +17,7 @@ setup(
     zip_safe=True,
     maintainer='gelidonya_2',
     maintainer_email='gelidonya_2@todo.todo',
-    description='ZED2i RGB uzerinde YOLO ile hedef tespiti (Parkur-3)',
+    description='ZED2i RGB uzerinde HSV ile hedef tespiti (Parkur-3)',
     license='MIT',
     tests_require=['pytest'],
     entry_points={

@@ -31,6 +31,17 @@ mission_manager_node:
     parkur3_mode: "GUIDED"      # kamikaze setpoint gonderir
     emergency_mode: "HOLD"
     mode_retry_period_s: 1.0    # mod dogrulanmazsa set_mode'u tekrar dene
+    enable_motion: false
+    enable_setpoint_publish: false
+    p2_finish_confirm_s: 2.0
+    safe_pause_s: 3.0
+    hold_confirm_timeout_s: 5.0
+    mode_command_max_retries: 3
+    mode_command_timeout_s: 1.0
+    mode_transition_grace_s: 2.0
+    servo8_timeout_s: 1.0
+    yolo_timeout_s: 0.5
+    zed_timeout_s: 1.0
     # Parkur-2 GUIDED navigasyonu:
     p2_send_guided_target: true # WP5'i hedef olarak yayinla
     p2_arrival_radius_m: 2.5    # WP5'e bu mesafede varilmis sayilir -> P3
@@ -44,6 +55,90 @@ iha_color_receiver_node:
     udp_port: 5010
     default_color: ""           # IHA'siz test icin "red"/"green"/"black"
     republish_period_s: 1.0
+
+# Mission Planner DO_SET_SERVO ile ayarlanan renk cikisini salt-okunur izle.
+# Canli MAVROS verisinde renk PWM'i SERVO8 / channels[7] uzerindedir.
+# /iha/target_color yerine ayri /servo8/target_color yayinlar; kaynaklar
+# sonraki entegrasyon asamasina kadar birbirini ezmez.
+servo8_color_receiver_node:
+  ros__parameters:
+    rc_out_topic: "/mavros/rc/out"
+    channel_index: 7             # SERVO8 = sifir tabanli channels[7]
+    red_pwm_min: 1050
+    red_pwm_max: 1200
+    black_pwm_min: 1400
+    black_pwm_max: 1600
+    green_pwm_min: 1800
+    green_pwm_max: 2000
+    timeout_s: 5.0
+    debounce_samples: 3
+    hysteresis_pwm: 20
+    diagnostic_rate_hz: 5.0
+
+# Parkur-3 Asama 2: yalnizca renk + bbox + yaw debug/status.
+# Bu dugum MAVROS setpoint, mod, RC override veya PWM komutu yayinlamaz.
+parkur3_guidance_node:
+  ros__parameters:
+    enabled: true
+    debug_only: true
+    simulate_p3_active: false
+    servo8_color_topic: "/servo8/target_color"
+    servo8_status_topic: "/servo8/status"
+    yolo_detections_topic: "/yolo/detections"
+    camera_info_topic: "/zed/zed_node/rgb/color/rect/camera_info"
+    depth_topic: "/zed/zed_node/depth/depth_registered"
+    mavros_state_topic: "/mavros/state"
+    mission_state_topic: "/mission/state"
+    yaw_error_topic: "/parkur3/yaw_error_deg"
+    guidance_status_topic: "/parkur3/guidance_status"
+    selected_detection_topic: "/parkur3/selected_detection"
+    detection_stamp_topic: "/yolo/detection_stamp"
+    detection_timeout_s: 3.0
+    servo8_timeout_s: 5.0
+    camera_info_timeout_s: 2.0
+    depth_timeout_s: 3.0
+    min_depth_valid_ratio: 0.25
+    min_target_distance_m: 0.30
+    max_target_distance_m: 20.0
+    slowdown_distance_m: 4.0
+    stop_distance_m: 1.5
+    yaw_filter_alpha: 0.35
+    proposed_max_linear_speed: 0.50
+    proposed_max_yaw_rate: 0.40
+    proposed_yaw_gain: 0.02
+    fallback_image_width: 1280
+    fallback_horizontal_fov_deg: 90.0
+    center_deadband_px: 40.0
+    target_confidence: 0.20
+    target_confirm_count: 3
+    target_confirm_window_s: 2.0
+    target_confirm_max_gap_s: 1.3
+    target_reacquire_grace_s: 1.0
+    target_match_min_iou: 0.10
+    target_match_max_center_delta: 0.35
+    target_match_max_size_ratio: 2.50
+    depth_consistency_max_spread_m: 0.60
+    depth_consistency_max_spread_ratio: 0.20
+    min_depth_sample_count: 10
+    align_yaw_threshold_deg: 8.0
+    final_approach_distance_m: 2.0
+    contact_distance_m: 1.0
+    proposed_final_linear_speed: 0.15
+    search_step_deg: 5.0
+    search_limit_deg: 15.0
+    search_settle_s: 1.3
+    contact_confirm_duration_s: 0.8
+    max_detection_source_age_s: 1.5
+    max_depth_source_age_s: 1.5
+    max_detection_depth_delta_s: 0.15
+    # upper_eroded: duba kenari ve suyla birlesen alt bolgeyi depth ROI'den at.
+    # Eski davranis icin depth_roi_mode: "center" kullanilabilir.
+    depth_roi_mode: "upper_eroded"
+    depth_roi_fraction: 0.50
+    depth_bbox_inset_fraction: 0.20
+    depth_roi_vertical_start: 0.25
+    depth_roi_vertical_end: 0.60
+    status_rate_hz: 10.0
 
 # Hedefleme mantigi: kamikaze_color_controller.py (ROS'tan bagimsiz cekirdek).
 # Bu dugum onun ROS sarmalayicisidir.
@@ -107,6 +202,9 @@ video_recorder_node:
     record_map: true
     map_pixels: 480
     queue_size: 30
+    gate_map_recording_to_parkur2: true
+    map_stale_timeout_s: 3.0
+    map_recording_status_topic: "/recording/parkur2_obstacle_map_video_active"
 
 # Dosya 3'un kaynagi: OccupancyGrid uretir
 obstacle_map_node:
@@ -119,13 +217,22 @@ obstacle_map_node:
     min_range: 0.30                 # obstacle_bridge ile ayni algilama araligi
     max_range: 3.00
 
+# Parkur-2 point cloud filtresi: ham ZED bulutunu engel adaylarina indirger.
+pointcloud_filter_node:
+  ros__parameters:
+    cloud_topic: "/zed/zed_node/point_cloud/cloud_registered"
+    output_topic: "/perception/filtered_obstacle_cloud"
+    coordinate_mode: "ros"
+    min_forward: 0.30
+    max_forward: 3.00
+
 # Mevcut algilama dugumu (Parkur-2 BendyRuler beslemesi)
 # NOT: ZED2i ros2 wrapper topic on-eki launch'a gore /zed/zed_node ya da
 # /zed2i/zed_node olabilir. 'ros2 topic list' ile dogrulayip gerekiyorsa
 # cloud_topic/image_topic degerlerini guncelle.
 obstacle_bridge_node:
   ros__parameters:
-    cloud_topic: "/zed/zed_node/point_cloud/cloud_registered"
+    cloud_topic: "/perception/filtered_obstacle_cloud"
     scan_topic: "/mavros/obstacle/send"
     coordinate_mode: "ros"
     start_enabled: false        # mission_manager Parkur-2'de acar
@@ -133,7 +240,7 @@ obstacle_bridge_node:
     # Sektorlere bolunmus mesafeler OBSTACLE_DISTANCE olarak CUAV X7+'a gider;
     # bos sektorler BendyRuler icin "guvenli yon" anlamina gelir.
     min_forward: 0.30
-    max_range: 3.0
+    max_range: 3.00
     min_height: -0.20           # su yuzeyi/dalga yansimasi altta kalir
     max_height: 2.00
     fov_deg: 100.0
@@ -142,21 +249,61 @@ obstacle_bridge_node:
     # Orin Nano'da ZED+YOLO+cloud ayni anda kosar; her N. noktayi isle (CPU dususu).
     point_stride: 3
 
-# YOLO tespit dugumu (Parkur-3)
-# Orin Nano: en iyi performans icin modeli TensorRT'ye (.engine) export edip
-# yuklemek onerilir. imgsz'i 416/512'ye dusurmek FPS'i artirir.
+# Kalici HSV hedef tespit dugumu (Parkur-3).
+# Executable ve topic adlari mevcut ROS arayuzu icin korunur.
 zed_yolo_node:
   ros__parameters:
     image_topic: "/zed/zed_node/rgb/color/rect/image"
-    model_path: "/home/gelidonya_2/obstacle_map_ws/yolo_jetson/best2.pt"
-    device: 0
-    conf: 0.35
-    imgsz: 416
-    process_every_n_frames: 2
-    # Ayni dizinde best2.engine varsa onu kullan; yoksa .pt'ye guvenli don.
-    # Engine'i hedef Jetson/TensorRT surumunde olustur.
-    prefer_tensorrt: true
-
+    process_every_n_frames: 1
+    metrics_period_s: 5.0
+    servo8_color_topic: "/servo8/target_color"
+    servo8_status_topic: "/servo8/status"
+    servo8_timeout_s: 5.0
+    require_target_color: false
+    fallback_target_color: "red"
+    publish_annotated: true
+    # Uretim HSV renk maskesi ve sekil dogrulama parametreleri.
+    hsv_enabled: true
+    hsv_red_h1_min: 0
+    hsv_red_h1_max: 10
+    hsv_red_h2_min: 170
+    hsv_red_h2_max: 180
+    hsv_red_s_min: 90
+    hsv_red_v_min: 50
+    hsv_green_h_min: 35
+    hsv_green_h_max: 90
+    hsv_green_s_min: 60
+    hsv_green_v_min: 35
+    hsv_black_s_max: 255
+    hsv_black_v_max: 70
+    hsv_min_color_ratio: 0.12
+    hsv_min_black_ratio: 0.20
+    hsv_black_max_color_ratio: 0.85
+    hsv_morph_open_px: 3
+    hsv_morph_close_px: 5
+    hsv_min_solidity: 0.45
+    hsv_min_bbox_area_px: 64
+    # Tam goruntu aday uretimi ve zamansal dogrulama.
+    hsv_only_min_contour_area_px: 250
+    hsv_only_max_contour_area_ratio: 0.35
+    hsv_only_min_aspect_ratio: 0.20
+    hsv_only_max_aspect_ratio: 3.50
+    hsv_only_min_solidity: 0.45
+    hsv_only_min_color_ratio: 0.18
+    hsv_only_roi_top_ratio: 0.05
+    hsv_only_roi_bottom_ratio: 0.95
+    hsv_only_max_candidates: 10
+    hsv_only_confirm_frames: 3
+    hsv_only_black_confirm_frames: 4
+    hsv_only_max_center_jump_ratio: 0.20
+    hsv_only_max_bbox_scale_ratio: 2.0
+    hsv_only_candidate_timeout_s: 1.0
+    # Ince zemin/yansima kuyruklarini ana kompakt govdeden ayirir.
+    hsv_tail_trim_enabled: true
+    hsv_tail_row_fill_ratio: 0.10
+    hsv_tail_min_rows: 35
+    hsv_bottom_touch_penalty: 0.10
+    hsv_max_bbox_height_ratio: 0.95
 # KARA KUTU: gorev sirasinda ekrana bakamayacagimiz icin terminalde
 # gorecegimiz her seyi diske yazar (/rosout, FC mesajlari, dugum cokmeleri,
 # Jetson sicakligi) ve gorev sonunda ozet uretir.

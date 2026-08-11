@@ -38,7 +38,9 @@ from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 
 from std_msgs.msg import String, Float32MultiArray
 
-from mission_interfaces.msg import MissionState, TargetColor, KamikazeStatus
+from mission_interfaces.msg import (
+    MissionState, TargetColor, KamikazeStatus, Parkur3GuidanceStatus,
+)
 
 from .common import Topics, SENSOR_QOS, COMMAND_QOS, STATE_QOS
 
@@ -95,6 +97,9 @@ class MissionLoggerNode(Node):
                                  self.on_sectors, COMMAND_QOS, callback_group=cb)
         self.create_subscription(String, Topics.YOLO_DETECTIONS,
                                  self.on_yolo, COMMAND_QOS, callback_group=cb)
+        self.create_subscription(
+            Parkur3GuidanceStatus, '/parkur3/guidance_status',
+            self.on_parkur3_guidance, STATE_QOS, callback_group=cb)
 
         if MAVROS_AVAILABLE:
             self.create_subscription(MavrosState, Topics.MAVROS_STATE,
@@ -168,6 +173,55 @@ class MissionLoggerNode(Node):
 
     def on_yolo(self, msg: String):
         self._write('yolo', {'detections': msg.data})
+
+    def on_parkur3_guidance(self, msg: Parkur3GuidanceStatus):
+        """Structured dry-run confirmation/depth/controller evidence."""
+        self._write('parkur3_guidance', {
+            'detection_confirm_count': int(msg.detection_confirm_count),
+            'detection_miss_count': int(msg.detection_miss_count),
+            'candidate_class': msg.candidate_class,
+            'candidate_confidences': list(msg.candidate_confidences),
+            'bbox_centers': list(zip(
+                msg.candidate_bbox_center_x,
+                msg.candidate_bbox_center_y)),
+            'bbox_iou': float(msg.candidate_last_iou),
+            'bbox_center_delta': float(msg.candidate_center_delta),
+            'depth_samples_m': list(msg.confirmation_depth_samples_m),
+            'depth_median_m': float(msg.confirmation_depth_median_m),
+            'depth_spread_m': float(msg.confirmation_depth_spread_m),
+            'depth_spread_ratio': float(msg.confirmation_depth_spread_ratio),
+            'depth_consistent': bool(msg.confirmation_depth_consistent),
+            'target_confirmed': bool(msg.target_confirmed),
+            'state': msg.controller_state,
+            'yaw_error_deg': float(msg.filtered_yaw_error_deg),
+            'proposed_linear': float(msg.proposed_linear_speed),
+            'proposed_yaw': float(msg.proposed_yaw_rate),
+            'target_loss_reason': msg.target_loss_reason,
+            'abort_reason': msg.abort_reason,
+            'simulated_p3_state': msg.simulated_p3_state,
+            'previous_p3_state': msg.previous_p3_state,
+            'transition_reason': msg.p3_transition_reason,
+            'actual_flight_mode': msg.actual_flight_mode,
+            'actual_armed': bool(msg.actual_armed),
+            'simulate_p3_active': bool(msg.simulate_p3_active),
+            'simulation_activation_reason': msg.simulation_activation_reason,
+            'would_request_guided': bool(msg.would_request_guided),
+            'guided_request_sent': bool(msg.guided_request_sent),
+            'guided_feedback_received': bool(msg.guided_feedback_received),
+            'would_publish_motion': bool(msg.would_publish_motion),
+            'motion_message_published': bool(msg.motion_message_published),
+            'would_request_hold': bool(msg.would_request_hold),
+            'hold_request_sent': bool(msg.hold_request_sent),
+            'real_motion_ready': bool(msg.real_motion_ready),
+            'real_motion_inhibit_reasons': list(
+                msg.real_motion_inhibit_reasons),
+            'search_step_index': int(msg.search_step_index),
+            'search_heading_offset_deg': float(
+                msg.search_heading_offset_deg),
+            'search_settle_remaining_s': float(
+                msg.search_settle_remaining_s),
+            'target_distance_m': float(msg.target_distance_m),
+        })
 
     def on_mavros(self, msg):
         self._write('mavros_state', {

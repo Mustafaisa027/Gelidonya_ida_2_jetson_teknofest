@@ -23,3 +23,7 @@ __pycache__/
 =
 yolo_jetson/.venv/
 yolo_jetson/runs/
+*.bak
+*.save
+__pycache__/
+*.py[cod]

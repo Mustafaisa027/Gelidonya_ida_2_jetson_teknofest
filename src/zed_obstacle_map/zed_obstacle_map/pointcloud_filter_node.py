@@ -3,10 +3,17 @@ import struct
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (
+    qos_profile_sensor_data,
+    QoSProfile,
+    QoSReliabilityPolicy,
+    QoSHistoryPolicy,
+    QoSDurabilityPolicy,
+)
 
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header, Float32MultiArray
+from mission_interfaces.msg import MissionState
 
 
 class PointCloudFilterNode(Node):
@@ -89,14 +96,23 @@ class PointCloudFilterNode(Node):
 
         self.print_debug = bool(self.get_parameter('print_debug').value)
         self.debug_counter = 0
+        self.parkur2_active = False
 
-        # ZED BEST_EFFORT yayinlar -> sensor QoS (qos-mismatch onlenir)
-        self.cloud_sub = self.create_subscription(
-            PointCloud2,
-            self.cloud_topic,
-            self.cloud_callback,
-            qos_profile_sensor_data
+        # Mission state TRANSIENT_LOCAL oldugu icin gec baslayan node da son
+        # durumu alir. Sayisal state kopyalamak yerine mesaj sabitini kullan.
+        state_qos = QoSProfile(
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
         )
+        self.state_sub = self.create_subscription(
+            MissionState, '/mission/state', self.mission_state_callback,
+            state_qos)
+
+        # Raw cloud aboneligi yalniz Parkur-2'de olusturulur. ZED wrapper
+        # subscriber yokken point cloud retrieve/publish isini yapmaz.
+        self.cloud_sub = None
 
         self.filtered_pub = self.create_publisher(
             PointCloud2,
@@ -113,6 +129,21 @@ class PointCloudFilterNode(Node):
         self.get_logger().info(f'Listening: {self.cloud_topic}')
         self.get_logger().info(f'Publishing filtered cloud: {self.output_topic}')
         self.get_logger().info(f'Coordinate mode: {self.coordinate_mode}')
+
+    def mission_state_callback(self, msg):
+        active = (msg.state == MissionState.STATE_PARKUR2)
+        if active == self.parkur2_active:
+            return
+        self.parkur2_active = active
+        if active:
+            self.cloud_sub = self.create_subscription(
+                PointCloud2, self.cloud_topic, self.cloud_callback,
+                qos_profile_sensor_data)
+            self.get_logger().info('Parkur-2 cloud filtering enabled')
+        elif self.cloud_sub is not None:
+            self.destroy_subscription(self.cloud_sub)
+            self.cloud_sub = None
+            self.get_logger().info('Parkur-2 cloud filtering disabled')
 
     def read_points_xyz(self, cloud_msg):
         fields = {field.name: field.offset for field in cloud_msg.fields}
@@ -222,6 +253,11 @@ class PointCloudFilterNode(Node):
         return msg
 
     def cloud_callback(self, msg):
+        # Parkur-2 disinda PointCloud2 verisine dokunma: deserialize, voxel ve
+        # yeni cloud allocation maliyetlerini tamamen atla.
+        if not self.parkur2_active:
+            return
+
         input_count = 0
         roi_count = 0
         output_points = []

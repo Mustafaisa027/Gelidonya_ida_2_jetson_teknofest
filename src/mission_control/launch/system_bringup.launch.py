@@ -62,6 +62,30 @@ def generate_launch_description():
             description='MAVROS FCU bağlantısı (CUAV X7+)'
         ),
         DeclareLaunchArgument('use_zed', default_value='true'),
+        DeclareLaunchArgument(
+            'zed_serial_number', default_value='77369279',
+            description='ZED2i kamera seri numarasi'
+        ),
+        DeclareLaunchArgument(
+            'zed_param_overrides',
+            default_value=(
+                'general.grab_resolution:=HD720;'
+                'general.grab_frame_rate:=30;'
+                'general.pub_frame_rate:=15.0;'
+                'depth.depth_mode:=NEURAL_LIGHT;'
+                'depth.depth_stabilization:=0;'
+                'depth.publish_depth_map:=true;'
+                'depth.publish_point_cloud:=true;'
+                'depth.point_cloud_freq:=5.0;'
+                'pos_tracking.pos_tracking_enabled:=false;'
+                'pos_tracking.publish_tf:=false;'
+                'pos_tracking.publish_map_tf:=false;'
+                'mapping.mapping_enabled:=false;'
+                'object_detection.od_enabled:=false;'
+                'body_tracking.bt_enabled:=false'
+            ),
+            description='ZED2i kararlilik icin dusuk-yuk parametreleri'
+        ),
         DeclareLaunchArgument('use_mavros', default_value='true'),
         DeclareLaunchArgument('params_file', default_value=default_params),
         DeclareLaunchArgument(
@@ -81,9 +105,19 @@ def generate_launch_description():
                 FindPackageShare('zed_wrapper'), 'launch', 'zed_camera.launch.py'
             ])
         ]),
-        launch_arguments={'camera_model': 'zed2i'}.items(),
+        launch_arguments={
+            'camera_model': 'zed2i',
+            'serial_number': LaunchConfiguration('zed_serial_number'),
+            'publish_tf': 'false',
+            'publish_map_tf': 'false',
+            'param_overrides': LaunchConfiguration('zed_param_overrides'),
+        }.items(),
         condition=IfCondition(LaunchConfiguration('use_zed')),
     )
+    zed_profile_check = LogInfo(msg=(
+        'ZED Parkur-3 profile: depth_stabilization=0, pos_tracking=false, '
+        'publish_tf=false, publish_map_tf=false. Runtime ZED logunda '
+        '"Starting Positional Tracking" gorulmemelidir.'))
 
     # ------------------------------------------------------------------
     # 2) MAVROS (CUAV X7+ / ArduPilot köprüsü)
@@ -128,4 +162,4 @@ def generate_launch_description():
         actions=[LogInfo(msg='Gorev dugumleri baslatiliyor...'), mission],
     )
 
-    return LaunchDescription(args + [zed, mavros, mission_delayed])
+    return LaunchDescription(args + [zed_profile_check, zed, mavros, mission_delayed])

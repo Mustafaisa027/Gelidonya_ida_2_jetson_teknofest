@@ -1,0 +1,84 @@
+std_msgs/Header header
+
+bool debug_only
+bool command_allowed
+string command_inhibit_reason
+
+bool servo8_valid
+uint16 servo8_pwm
+uint8 target_color
+string target_color_name
+bool target_color_known
+
+bool detection_fresh
+bool target_detected
+string selected_class
+float32 selected_confidence
+float32 bbox_center_x
+float32 bbox_center_y
+string target_side
+
+bool camera_info_valid
+string camera_model_source
+float32 camera_fx
+float32 camera_cx
+float32 yaw_error_deg
+float32 raw_yaw_error_deg
+float32 filtered_yaw_error_deg
+
+bool depth_valid
+float32 target_distance_m
+float32 depth_age_ms
+float32 depth_valid_pixel_ratio
+uint32 depth_sample_count
+float32 detection_age_ms
+float32 servo8_age_ms
+bool target_locked
+
+uint32 detection_confirm_count
+uint32 detection_miss_count
+string candidate_class
+float32[] candidate_confidences
+float32[] candidate_bbox_center_x
+float32[] candidate_bbox_center_y
+float32 candidate_last_iou
+float32 candidate_center_delta
+float32[] confirmation_depth_samples_m
+float32 confirmation_depth_median_m
+float32 confirmation_depth_spread_m
+float32 confirmation_depth_spread_ratio
+bool confirmation_depth_consistent
+bool target_confirmed
+string target_loss_reason
+string abort_reason
+
+string actual_flight_mode
+bool actual_armed
+bool simulate_p3_active
+string simulation_activation_reason
+string simulated_p3_state
+string previous_p3_state
+string p3_transition_reason
+bool would_request_guided
+bool guided_request_sent
+bool guided_feedback_received
+bool would_publish_motion
+bool motion_message_published
+bool would_request_hold
+bool hold_request_sent
+bool real_motion_ready
+string[] real_motion_inhibit_reasons
+int32 search_step_index
+float32 search_heading_offset_deg
+float32 search_settle_remaining_s
+bool target_seen_during_search_step
+
+float32 proposed_linear_speed
+float32 proposed_yaw_rate
+string controller_state
+
+bool mavros_connected
+bool armed
+string flight_mode
+bool operator_override_required_later
+string note

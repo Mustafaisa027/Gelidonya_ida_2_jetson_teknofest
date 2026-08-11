@@ -219,7 +219,7 @@ class ObstacleBridgeNode(Node):
                 continue
 
             roi_total += 1
-            angle = math.atan2(lateral, forward)
+            angle = math.atan2(-lateral, forward)
 
             if angle < self.angle_min_edge or angle >= self.angle_max_edge:
                 continue

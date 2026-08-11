@@ -10,6 +10,14 @@ uint8 STATE_PARKUR2=3     # engelli nokta takip (WP4 -> WP5), kacis ACIK
 uint8 STATE_PARKUR3=4     # kamikaze angajman (WP5 sonrasi)
 uint8 STATE_DONE=5        # gorev tamam
 uint8 STATE_EMERGENCY=6   # acil durdurma / kill
+uint8 STATE_PARKUR2_FINISH_DETECTED=7
+uint8 STATE_HOLD_OR_SAFE_PAUSE=8
+uint8 STATE_PARKUR3_PRECHECK=9
+uint8 STATE_PARKUR3_GUIDED_READY=10
+uint8 STATE_PARKUR3_TRACKING=11
+uint8 STATE_PARKUR3_TARGET_LOST=12
+uint8 STATE_PARKUR3_FINISHED=13
+uint8 STATE_DONE_HOLD=14
 
 std_msgs/Header header
 
@@ -22,5 +30,9 @@ bool avoidance_active     # engelden kacinma besleme aktif mi
 bool kamikaze_active      # kamikaze mantigi aktif mi
 bool armed                # arac arm durumda mi
 string flight_mode        # MAVROS ucus modu (AUTO, GUIDED, HOLD...)
+bool operator_override
+bool motion_allowed
+bool precheck_passed
+string transition_reason
 
 string info               # insan-okur durum aciklamasi

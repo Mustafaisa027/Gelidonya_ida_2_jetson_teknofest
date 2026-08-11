@@ -14,6 +14,9 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/MissionState.msg"
   "msg/TargetColor.msg"
   "msg/KamikazeStatus.msg"
+  "msg/Servo8ColorStatus.msg"
+  "msg/Parkur3SelectedDetection.msg"
+  "msg/Parkur3GuidanceStatus.msg"
   "srv/SetTargetColor.srv"
   "srv/SetParkur.srv"
   DEPENDENCIES std_msgs builtin_interfaces

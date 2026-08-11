@@ -7,7 +7,7 @@ Tum gorev sistemini tek komutla ayaga kaldirir:
   ros2 launch mission_control mission_bringup.launch.py
 
 Baslattigi dugumler:
-  mission_control:  mission_manager, iha_color_receiver, kamikaze, mission_logger
+  mission_control:  mission_manager, renk alicilari, kamikaze, mission_logger
   zed_obstacle_map: obstacle_bridge (Parkur-2 BendyRuler beslemesi)
   yolo_jetson:      zed_yolo  (Parkur-3 tespit)  [use_yolo:=true ise]
 
@@ -15,6 +15,8 @@ Argumanlar:
   params_file   : parametre yaml yolu
   use_yolo      : YOLO dugumunu baslat (default true)
   use_avoidance : obstacle_bridge dugumunu baslat (default true)
+  use_servo8_color : Servo 8 renk alicisini baslat (default true)
+  use_parkur3_guidance : Parkur 3 salt-okunur guidance debug (default true)
 
 NOT: ZED wrapper ve MAVROS ayri launch'lardir; onlar zaten calisiyor
 varsayilir. Bu launch sadece gorev katmanini baslatir.
@@ -43,11 +45,19 @@ def generate_launch_description():
     )
     use_avoidance = DeclareLaunchArgument(
         'use_avoidance', default_value='true',
-        description='obstacle_bridge (BendyRuler beslemesi) dugumunu baslat'
+        description='Cloud filtresi ve obstacle_bridge dugumlerini baslat'
     )
     use_recording = DeclareLaunchArgument(
         'use_recording', default_value='true',
         description='Sartname veri teslimi (Dosya 1/2/3) kayit dugumleri'
+    )
+    use_servo8_color = DeclareLaunchArgument(
+        'use_servo8_color', default_value='true',
+        description='Salt-okunur Servo 8 renk alicisini baslat'
+    )
+    use_parkur3_guidance = DeclareLaunchArgument(
+        'use_parkur3_guidance', default_value='true',
+        description='Parkur 3 guidance debug dugumunu baslat (hareket komutu yok)'
     )
 
     params = LaunchConfiguration('params_file')
@@ -60,6 +70,17 @@ def generate_launch_description():
         package='mission_control', executable='iha_color_receiver_node',
         name='iha_color_receiver_node', output='screen', parameters=[params],
     )
+    servo8_color = Node(
+        package='mission_control', executable='servo8_color_receiver_node',
+        name='servo8_color_receiver_node', output='screen',
+        parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_servo8_color')),
+    )
+    parkur3_guidance = Node(
+        package='mission_control', executable='parkur3_guidance_node',
+        name='parkur3_guidance_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_parkur3_guidance')),
+    )
     kamikaze = Node(
         package='mission_control', executable='kamikaze_node',
         name='kamikaze_node', output='screen', parameters=[params],
@@ -71,6 +92,11 @@ def generate_launch_description():
     logger = Node(
         package='mission_control', executable='mission_logger_node',
         name='mission_logger_node', output='screen', parameters=[params],
+    )
+    pointcloud_filter = Node(
+        package='zed_obstacle_map', executable='pointcloud_filter_node',
+        name='pointcloud_filter_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_avoidance')),
     )
     obstacle_bridge = Node(
         package='zed_obstacle_map', executable='obstacle_bridge_node',
@@ -101,8 +127,10 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
-        params_file, use_yolo, use_avoidance, use_recording,
-        mission_manager, iha_color, kamikaze, logger, blackbox,
-        obstacle_bridge, yolo,
+        params_file, use_yolo, use_avoidance, use_recording, use_servo8_color,
+        use_parkur3_guidance,
+        mission_manager, iha_color, servo8_color, parkur3_guidance,
+        kamikaze, logger, blackbox,
+        pointcloud_filter, obstacle_bridge, yolo,
         telemetry_logger, video_recorder, obstacle_map,
     ])

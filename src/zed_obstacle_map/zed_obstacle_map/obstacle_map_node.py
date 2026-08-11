@@ -2,11 +2,18 @@ import math
 import struct
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import (
+    qos_profile_sensor_data,
+    QoSProfile,
+    QoSReliabilityPolicy,
+    QoSHistoryPolicy,
+    QoSDurabilityPolicy,
+)
 
 from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Header
+from mission_interfaces.msg import MissionState
 
 
 class ZedObstacleMapNode(Node):
@@ -40,14 +47,19 @@ class ZedObstacleMapNode(Node):
 
         self.width_cells = int(self.map_width_m / self.resolution)
         self.height_cells = int(self.map_height_m / self.resolution)
+        self.parkur2_active = False
 
-        # ZED BEST_EFFORT yayinlar -> sensor QoS (qos-mismatch onlenir)
-        self.sub = self.create_subscription(
-            PointCloud2,
-            self.cloud_topic,
-            self.cloud_callback,
-            qos_profile_sensor_data
+        state_qos = QoSProfile(
+            reliability=QoSReliabilityPolicy.RELIABLE,
+            history=QoSHistoryPolicy.KEEP_LAST,
+            depth=1,
+            durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
         )
+        self.state_sub = self.create_subscription(
+            MissionState, '/mission/state', self.mission_state_callback,
+            state_qos)
+
+        self.sub = None
 
         self.pub = self.create_publisher(
             OccupancyGrid,
@@ -57,6 +69,21 @@ class ZedObstacleMapNode(Node):
 
         self.get_logger().info(f'Listening cloud: {self.cloud_topic}')
         self.get_logger().info('Publishing map: /zed_obstacle_map/grid')
+
+    def mission_state_callback(self, msg):
+        active = (msg.state == MissionState.STATE_PARKUR2)
+        if active == self.parkur2_active:
+            return
+        self.parkur2_active = active
+        if active:
+            self.sub = self.create_subscription(
+                PointCloud2, self.cloud_topic, self.cloud_callback,
+                qos_profile_sensor_data)
+            self.get_logger().info('Parkur-2 obstacle map enabled')
+        elif self.sub is not None:
+            self.destroy_subscription(self.sub)
+            self.sub = None
+            self.get_logger().info('Parkur-2 obstacle map disabled')
 
     def read_points_xyz(self, cloud_msg):
         """
@@ -88,6 +115,9 @@ class ZedObstacleMapNode(Node):
                 yield x, y, z
 
     def cloud_callback(self, msg):
+        if not self.parkur2_active:
+            return
+
         grid = [-1] * (self.width_cells * self.height_cells)
 
         """
