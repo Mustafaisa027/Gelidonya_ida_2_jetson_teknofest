@@ -1,0 +1,48 @@
+std_msgs/Header header
+
+bool mavros_connected
+
+bool forward_speed_valid
+float32 actual_forward_speed_mps
+float32 forward_speed_age_ms
+string velocity_frame_id
+string velocity_source       # LOCAL_BODY, LOCAL_ODOM, GLOBAL_POSITION_INT, NONE
+
+bool yaw_rate_valid
+float32 actual_yaw_rate_rps
+float32 yaw_rate_age_ms
+string imu_frame_id
+
+bool heading_valid
+float32 actual_heading_deg
+float32 heading_age_ms
+
+bool local_position_valid
+float32 local_position_x_m
+float32 local_position_y_m
+float32 local_position_age_ms
+
+# SEARCH_ADVANCE-only position measurement; never published as odometry.
+bool search_position_valid
+string search_position_source  # LOCAL_POSITION, GLOBAL_POSITION_INT, NONE
+float32 search_position_x_m
+float32 search_position_y_m
+float64 search_position_latitude_deg
+float64 search_position_longitude_deg
+float32 search_position_age_ms
+float32 search_position_horizontal_accuracy_m
+
+bool longitudinal_acceleration_valid
+float32 longitudinal_acceleration_mps2
+bool impact_motion_evidence
+string impact_motion_reason
+
+bool feedback_fresh
+string invalid_reason
+
+bool guidance_fresh
+float32 guidance_age_ms
+float32 desired_forward_mps
+float32 desired_yaw_rate_rps
+float32 forward_error_mps
+float32 yaw_rate_error_rps

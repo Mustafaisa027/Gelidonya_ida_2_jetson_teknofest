@@ -17,9 +17,10 @@ AKIS
               CUAV X7+'daki BendyRuler'i besler ve manevrayi ArduPilot yapar.
               Arac 0.30-3.00 m araligindaki engellerden kacar.
               -> WP5'e varilinca (mesafe esigi) PARKUR3
-  PARKUR3   : kamikaze aktif. IHA renk + YOLO ile hedefe angajman.
-              -> /kamikaze/status.engaged True olunca DONE
-  DONE      : gorev tamam (baslangica donus manuel yapilir)
+  PARKUR3_PRECHECK -> SEARCH -> ALIGN -> ATTACK -> REACQUIRE (gerektiginde)
+  -> TERMINAL_ATTACK -> IMPACT_CONFIRMED -> DONE_HOLD.
+  Parkur-3 hedefi Servo8 ile kilitlenen renkte, HSV-only olarak izlenir.
+  DONE_HOLD : tum hareket onerileri sifir; yeni gorev icin explicit reset gerekir.
   EMERGENCY : kill switch; her seyi durdur
 
 Bu dugum motoru DOGRUDAN surmez. Kacinmayi ArduPilot'un gomulu BendyRuler'ina
@@ -37,14 +38,21 @@ from rclpy.callback_groups import ReentrantCallbackGroup, MutuallyExclusiveCallb
 
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, LaserScan, PointCloud2
 
 from mission_interfaces.msg import (
     MissionState, TargetColor, KamikazeStatus, Servo8ColorStatus,
+    Parkur3GuidanceStatus, Parkur3MotionStatus, Parkur3Readiness,
 )
 from mission_interfaces.srv import SetTargetColor, SetParkur
 
 from .common import Topics, Services, SENSOR_QOS, COMMAND_QOS, STATE_QOS
+from .mission_flow_contract import (
+    accept_reached_event, coordinate_is_valid, p2_target_authority,
+    critical_heartbeat_stale, mode_handshake_status, mode_retry_allowed,
+    mission_at_start, mission_start_allowed, p3_done_hold_allowed,
+    validate_course_mission,
+)
 
 # MAVROS mesajlari (Jetson uzerinde mevcut). Gelistirme makinesinde
 # bulunmayabilir; import basarisiz olursa dugum yine calisir, sadece
@@ -85,6 +93,40 @@ COLOR_NAMES = {
 }
 
 
+def mode_request_allowed(manage_flight_mode, mode, operator_override):
+    """Pure gate used before any SetMode request state is created."""
+    return bool(manage_flight_mode and mode and not operator_override)
+
+
+def p2_setpoint_allowed(p2_send_target, enable_setpoint_publish):
+    """Require both independent Parkur-2 setpoint gates."""
+    return bool(p2_send_target and enable_setpoint_publish)
+
+
+def target_color_update_allowed(locked, color):
+    """Accept only supported colors before the physical mission starts."""
+    return bool(
+        not locked and int(color) in (
+            TargetColor.RED, TargetColor.GREEN, TargetColor.BLACK))
+
+
+def p3_precheck_sensor_required(mission_state):
+    """Limit high-rate image deserialization to the Parkur-3 lifecycle."""
+    return int(mission_state) in (
+        MissionState.STATE_PARKUR3,
+        MissionState.STATE_PARKUR3_PRECHECK,
+        MissionState.STATE_PARKUR3_GUIDED_READY,
+        MissionState.STATE_PARKUR3_TRACKING,
+        MissionState.STATE_PARKUR3_TARGET_LOST,
+        MissionState.STATE_PARKUR3_SEARCH,
+        MissionState.STATE_PARKUR3_ALIGN,
+        MissionState.STATE_PARKUR3_ATTACK,
+        MissionState.STATE_PARKUR3_REACQUIRE,
+        MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+        MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+    )
+
+
 class MissionManagerNode(Node):
 
     def __init__(self):
@@ -105,24 +147,28 @@ class MissionManagerNode(Node):
         self.declare_parameter('require_mission_before_start', False)
         self.declare_parameter('require_companion_nodes_before_start', False)
         self.declare_parameter('enable_avoidance_during_prearm', False)
+        self.declare_parameter('enable_debug_set_parkur_service', False)
         self.declare_parameter(
             'required_companion_nodes',
-            ['kamikaze_node', 'obstacle_bridge_node', 'zed_yolo_node']
+            ['obstacle_bridge_node', 'zed_hsv_node', 'parkur3_guidance_node']
         )
 
         # Ucus modu yonetimi. Baslangic: operator AUTO+ARM yapar -> gorev baslar.
         # Sonra mission_manager her parkur icin modu kendisi ayarlar:
         #   Parkur-1/2: AUTO  -> ArduPilot yuklu waypoint gorevini izler
         #               (Parkur-2'de gomulu BendyRuler engelden kacar)
-        #   Parkur-3:   GUIDED -> hedef bir waypoint degil (IHA'nin sectigi gorsel
-        #               hedef); companion/kamikaze setpoint gonderip ustune surer
+        #   Parkur-3:   GUIDED -> hedef bir waypoint degil; Servo8 renk authority
+        #               ve HSV guidance onerileri kullanilir. Bu turda motion kapali.
         # EMERGENCY: HOLD (araci durdur)
         self.declare_parameter('parkur1_mode', 'AUTO')
         self.declare_parameter('parkur2_mode', 'GUIDED')
         self.declare_parameter('parkur3_mode', 'GUIDED')
         self.declare_parameter('emergency_mode', 'HOLD')
-        self.declare_parameter('manage_flight_mode', True)  # False: sadece izle
+        self.declare_parameter('manage_flight_mode', False)  # safety: sadece izle
         self.declare_parameter('mode_retry_period_s', 1.0)  # mod dogrulanmazsa tekrar
+        # Alt sistem SetBool istegi bu sure icinde yanitlanmazsa birakilip
+        # yeniden gonderilir (yanitsiz kalan tek istek zinciri kilitlemesin).
+        self.declare_parameter('service_response_timeout_s', 2.0)
         self.declare_parameter('enable_motion', False)
         self.declare_parameter('enable_setpoint_publish', False)
         self.declare_parameter('p2_finish_confirm_s', 2.0)
@@ -134,13 +180,17 @@ class MissionManagerNode(Node):
         self.declare_parameter('servo8_timeout_s', 1.0)
         self.declare_parameter('yolo_timeout_s', 0.5)
         self.declare_parameter('zed_timeout_s', 1.0)
+        self.declare_parameter('p2_obstacle_timeout_s', 0.75)
+        self.declare_parameter('p2_obstacle_output_timeout_s', 0.50)
+        self.declare_parameter('p2_obstacle_clear_wait_s', 1.5)
+        self.declare_parameter('p3_readiness_timeout_s', 0.75)
 
         # Parkur-2 GUIDED navigasyonu:
         # Jetson WP5'i hedef olarak surekli gonderir; CUAV X7+ uzerindeki
         # BendyRuler (OA_TYPE=1) bu hedefe giderken ZED'den beslenen engellerden
         # kacar. Yani manevra/motor kontrolu ArduPilot'ta kalir, biz sadece
         # "nereye gidilecek" bilgisini veririz.
-        self.declare_parameter('p2_send_guided_target', True)
+        self.declare_parameter('p2_send_guided_target', False)
         self.declare_parameter('p2_arrival_radius_m', 2.5)   # WP5'e varis yaricapi
         self.declare_parameter('p2_target_alt', 0.0)         # deniz araci: 0
 
@@ -158,6 +208,8 @@ class MissionManagerNode(Node):
             self.get_parameter('require_companion_nodes_before_start').value)
         self.enable_avoidance_during_prearm = bool(
             self.get_parameter('enable_avoidance_during_prearm').value)
+        self.enable_debug_set_parkur_service = bool(
+            self.get_parameter('enable_debug_set_parkur_service').value)
         self.required_companion_nodes = [
             str(name).lstrip('/')
             for name in self.get_parameter('required_companion_nodes').value
@@ -169,6 +221,8 @@ class MissionManagerNode(Node):
         self.emergency_mode = str(self.get_parameter('emergency_mode').value)
         self.manage_flight_mode = bool(self.get_parameter('manage_flight_mode').value)
         self.mode_retry_period = float(self.get_parameter('mode_retry_period_s').value)
+        self.service_response_timeout_s = max(0.5, float(
+            self.get_parameter('service_response_timeout_s').value))
         self.enable_motion = bool(self.get_parameter('enable_motion').value)
         self.enable_setpoint_publish = bool(
             self.get_parameter('enable_setpoint_publish').value)
@@ -185,6 +239,14 @@ class MissionManagerNode(Node):
         self.servo8_timeout_s = float(self.get_parameter('servo8_timeout_s').value)
         self.yolo_timeout_s = float(self.get_parameter('yolo_timeout_s').value)
         self.zed_timeout_s = float(self.get_parameter('zed_timeout_s').value)
+        self.p2_obstacle_timeout_s = float(
+            self.get_parameter('p2_obstacle_timeout_s').value)
+        self.p2_obstacle_output_timeout_s = float(
+            self.get_parameter('p2_obstacle_output_timeout_s').value)
+        self.p2_obstacle_clear_wait_s = float(
+            self.get_parameter('p2_obstacle_clear_wait_s').value)
+        self.p3_readiness_timeout_s = float(
+            self.get_parameter('p3_readiness_timeout_s').value)
 
         self.p2_send_target = bool(self.get_parameter('p2_send_guided_target').value)
         self.p2_arrival_radius = float(self.get_parameter('p2_arrival_radius_m').value)
@@ -223,6 +285,8 @@ class MissionManagerNode(Node):
         self.last_zed_time = None
         self.last_camera_info_time = None
         self.precheck_detail = 'PRECHECK henuz calismadi'
+        self.p3_guidance_state = ''
+        self.p3_abort_reason = ''
 
         # Parkur-2 GUIDED navigasyonu icin konum bilgisi
         self.wp_targets = {}        # {seq: (lat, lon)} — yuklu gorevden
@@ -230,6 +294,32 @@ class MissionManagerNode(Node):
         self.current_lon = None
         self.gps_valid = False
         self.dist_to_wp5 = None
+        self.last_mission_time = None
+        self.mission_valid = False
+        self.mission_detail = 'mission_not_received'
+        self.mission_current_seq = -1
+        self.mission_at_start = False
+        self.reached_seqs = set()
+        self.last_p2_obstacle_time = None
+        self.last_p2_target_publish_time = None
+        self.p2_target_authority_ready = False
+        self.p2_blocking_reason = 'wrong_state'
+        self.p2_finish_candidate = False
+        self.p2_finish_confirmed = False
+        self.p2_target_issued = False
+        self.p2_obstacle_authority_start = None
+        self.last_p2_obstacle_output_time = None
+        self.p2_critical_fault = False
+        self.last_p3_readiness_time = None
+        self.p3_readiness_bench_ready = False
+        self.p3_readiness_field_ready = False
+        self.p3_readiness_mode_valid = False
+        self.p3_guided_handshake_started = False
+        self.last_p3_motion_status_time = None
+        self.p3_motion_unblocked = False
+        self.p3_motion_enable_requested = False
+        self.p3_motion_command_allowed = False
+        self.p3_critical_fault = False
 
         # Callback gruplari: agir/uzun servis cagrilari kontrol dongusunu
         # bloklamasin (ros2-robotics skill: blocking-callback).
@@ -258,8 +348,11 @@ class MissionManagerNode(Node):
             Bool, Topics.EMERGENCY, self.on_emergency, COMMAND_QOS,
             callback_group=self.cb_sensors
         )
+        # Servo8 rengi sadece DEGISIMDE ve TRANSIENT_LOCAL ile yayinlanir.
+        # VOLATILE abone gec baglandiginda latch'lenmis rengi hic almaz ve
+        # require_target_color=true profilinde gorev BOOT'ta kilitlenir.
         self.create_subscription(
-            TargetColor, Topics.IHA_TARGET_COLOR, self.on_target_color, COMMAND_QOS,
+            TargetColor, '/servo8/target_color', self.on_target_color, STATE_QOS,
             callback_group=self.cb_sensors
         )
         self.create_subscription(
@@ -270,14 +363,33 @@ class MissionManagerNode(Node):
             Servo8ColorStatus, Topics.SERVO8_STATUS, self.on_servo8_status,
             STATE_QOS, callback_group=self.cb_sensors)
         self.create_subscription(
+            Parkur3GuidanceStatus, '/parkur3/guidance_status',
+            self.on_parkur3_guidance, STATE_QOS,
+            callback_group=self.cb_sensors)
+        self.create_subscription(
+            Parkur3Readiness, '/parkur3/readiness',
+            self.on_parkur3_readiness, STATE_QOS,
+            callback_group=self.cb_sensors)
+        self.create_subscription(
+            Parkur3MotionStatus, Topics.PARKUR3_MOTION_STATUS,
+            self.on_parkur3_motion_status, STATE_QOS,
+            callback_group=self.cb_sensors)
+        self.create_subscription(
             String, Topics.YOLO_DETECTIONS, self.on_yolo_detections,
             COMMAND_QOS, callback_group=self.cb_sensors)
+        # These subscriptions exist only for the P3 precheck/lifecycle.  Their
+        # callbacks are lightweight, but receiving full-rate Image messages in
+        # P1/P2 still incurs DDS deserialization and executor scheduling cost.
+        self.zed_image_sub = None
+        self.camera_info_sub = None
         self.create_subscription(
-            Image, Topics.ZED_IMAGE, self.on_zed_image,
-            SENSOR_QOS, callback_group=self.cb_sensors)
+            PointCloud2, Topics.FILTERED_OBSTACLE_CLOUD,
+            self.on_filtered_obstacle_cloud, SENSOR_QOS,
+            callback_group=self.cb_sensors)
         self.create_subscription(
-            CameraInfo, Topics.ZED_CAMERA_INFO, self.on_camera_info,
-            SENSOR_QOS, callback_group=self.cb_sensors)
+            LaserScan, Topics.OBSTACLE_SEND,
+            self.on_p2_obstacle_output, SENSOR_QOS,
+            callback_group=self.cb_sensors)
 
         if MAVROS_AVAILABLE:
             self.create_subscription(
@@ -312,10 +424,14 @@ class MissionManagerNode(Node):
             SetTargetColor, Services.SET_TARGET_COLOR, self.srv_set_target_color,
             callback_group=self.cb_clients
         )
-        self.create_service(
-            SetParkur, Services.SET_PARKUR, self.srv_set_parkur,
-            callback_group=self.cb_clients
-        )
+        self.set_parkur_service = None
+        if self.enable_debug_set_parkur_service:
+            self.set_parkur_service = self.create_service(
+                SetParkur, Services.SET_PARKUR, self.srv_set_parkur,
+                callback_group=self.cb_clients
+            )
+            self.get_logger().warn(
+                'DEBUG service enabled: /mission/set_parkur')
         self.create_service(
             Trigger, Services.EMERGENCY_STOP, self.srv_emergency_stop,
             callback_group=self.cb_clients
@@ -347,7 +463,7 @@ class MissionManagerNode(Node):
         self._kamikaze_future = None
         self._kamikaze_last_cmd_time = None
         self._mode_desired = None       # istenen ucus modu (AUTO/GUIDED/HOLD)
-        self._mode_last_cmd_time = None # son set_mode cagrisi zamani (retry icin)
+        self._mode_last_cmd_time = None  # son set_mode cagrisi zamani (retry icin)
         self._mode_request_start_time = None
         self._mode_grace_until = None
         self._mode_retry_count = 0
@@ -364,6 +480,17 @@ class MissionManagerNode(Node):
             f'parkur1_last_wp={self.parkur1_last_wp} '
             f'parkur2_last_wp={self.parkur2_last_wp}'
         )
+        # Hangi profilin yuklendigi dosya adindan degil, ETKIN bayraklardan
+        # okunur. P2->P3 otonom gecisi bu ucu birden gerektirir.
+        p2_autonomous = (
+            self.manage_flight_mode and self.p2_send_target and
+            self.enable_setpoint_publish)
+        self.get_logger().warn(
+            f'YETKI PROFILI: manage_flight_mode={self.manage_flight_mode} '
+            f'p2_send_guided_target={self.p2_send_target} '
+            f'enable_setpoint_publish={self.enable_setpoint_publish} '
+            f'-> P2->P3 otonom gecis '
+            f'{"ACIK (yaris)" if p2_autonomous else "KAPALI (atolye)"}')
 
     # ======================================================================
     # CALLBACK'LER
@@ -374,10 +501,36 @@ class MissionManagerNode(Node):
         self.emergency = bool(msg.data)
 
     def on_mavros_state(self, msg):
+        was_connected = self.mavros_connected
+        was_armed = self.armed
         self.mavros_connected = msg.connected
         self.armed = msg.armed
         self.flight_mode = msg.mode
         current_mode = self.flight_mode.upper()
+
+        # One process may supervise more than one physical mission run.  A real
+        # armed->disarmed edge ends the current session without issuing any FCU
+        # command; the next ARM+AUTO must start with a clean waypoint history.
+        if (was_armed and not self.armed and
+                self.state not in (
+                    MissionState.STATE_BOOT, MissionState.STATE_READY)):
+            self._reset_mission_session()
+            return
+
+        # WaypointList has no source timestamp and is not a periodic heartbeat.
+        # A wall-clock timeout would reject a perfectly valid long P2 leg.
+        # Instead, bind the cached list to the MAVROS connection session: after
+        # a disconnect it cannot be reused until a new WaypointList arrives.
+        if was_connected and not self.mavros_connected:
+            self.mission_valid = False
+            self.mission_detail = 'invalidated_on_disconnect'
+            self.wp_targets = {}
+            self.reached_seqs.clear()
+            self.last_reached_wp = -1
+            self._mode_confirmed = False
+            self._mode_last_cmd_time = None
+            self._mode_retry_count = 0
+            self._mode_request_start_time = self.get_clock().now()
 
         # HOLD, guvenli pause ve PRECHECK boyunca manager'in izin verdigi
         # normal moddur; manager'in kendi HOLD istegi override sayilamaz.
@@ -408,21 +561,36 @@ class MissionManagerNode(Node):
                 'otomatik mod komutlari durduruldu')
 
     def on_wp_reached(self, msg):
-        self.last_reached_wp = int(msg.wp_seq)
-        self.get_logger().info(f'Waypoint ulasildi: seq={self.last_reached_wp}')
+        seq = int(msg.wp_seq)
+        if not accept_reached_event(
+                seq, self.mission_valid, self._mission_fresh(),
+                self.mavros_connected, self.parkur2_last_wp,
+                self.reached_seqs):
+            self.get_logger().warn(
+                f'Waypoint event reddedildi: seq={seq}; '
+                f'mission={self.mission_detail}, fresh={self._mission_fresh()}, '
+                f'connected={self.mavros_connected}',
+                throttle_duration_sec=2.0)
+            return
+        self.last_reached_wp = max(self.last_reached_wp, seq)
+        self.get_logger().info(f'Waypoint ulasildi (tek event): seq={seq}')
 
     def on_waypoints(self, msg):
         """Yuklu gorevden WP konumlarini al (Parkur-2 GUIDED hedefi icin)."""
-        targets = {}
-        for i, wp in enumerate(msg.waypoints):
-            # Sadece konum tasiyan komutlar (NAV_WAYPOINT vb.) anlamli
-            if wp.x_lat != 0.0 or wp.y_long != 0.0:
-                targets[i] = (wp.x_lat, wp.y_long)
-        if targets != self.wp_targets:
-            self.wp_targets = targets
+        self.last_mission_time = self.get_clock().now()
+        self.mission_current_seq = int(msg.current_seq)
+        self.mission_at_start = mission_at_start(msg.current_seq)
+        valid, detail, targets = validate_course_mission(
+            msg.waypoints, self.parkur2_last_wp, msg.current_seq)
+        changed = targets != self.wp_targets or valid != self.mission_valid
+        self.mission_valid = valid
+        self.mission_detail = detail
+        self.wp_targets = targets if valid else {}
+        if changed:
             self.get_logger().info(
-                f'Gorev alindi: {len(targets)} konumlu waypoint '
-                f'(WP{self.parkur2_last_wp} = seq {self.parkur2_last_wp})'
+                f'Gorev contract: valid={valid}, detail={detail}, '
+                f'count={len(msg.waypoints)}, current_seq={msg.current_seq}; '
+                f'WP{self.parkur2_last_wp}=seq {self.parkur2_last_wp}'
             )
 
     def on_global_pos(self, msg):
@@ -444,6 +612,10 @@ class MissionManagerNode(Node):
                 'Hedef renk gorev basladiktan sonra degistirilemez. Yok sayildi.'
             )
             return
+        if not target_color_update_allowed(False, msg.color):
+            self.get_logger().warn(
+                'Gecersiz/unknown hedef renk session cache icin reddedildi')
+            return
         self.target_color = msg.color
         self.get_logger().info(
             f'Hedef renk atandi: {COLOR_NAMES.get(msg.color, "?")} '
@@ -458,6 +630,22 @@ class MissionManagerNode(Node):
         self.last_servo8_time = self.get_clock().now()
         self.servo8_valid = bool(msg.valid)
 
+    def on_parkur3_guidance(self, msg: Parkur3GuidanceStatus):
+        self.p3_guidance_state = str(msg.controller_state)
+        self.p3_abort_reason = str(msg.abort_reason)
+
+    def on_parkur3_readiness(self, msg: Parkur3Readiness):
+        self.last_p3_readiness_time = self.get_clock().now()
+        self.p3_readiness_bench_ready = bool(msg.bench_ready)
+        self.p3_readiness_field_ready = bool(msg.field_motion_ready)
+        self.p3_readiness_mode_valid = bool(msg.expected_mode_valid)
+
+    def on_parkur3_motion_status(self, msg: Parkur3MotionStatus):
+        self.last_p3_motion_status_time = self.get_clock().now()
+        self.p3_motion_unblocked = not bool(msg.blocked)
+        self.p3_motion_enable_requested = bool(msg.enable_motion)
+        self.p3_motion_command_allowed = bool(msg.command_allowed)
+
     def on_yolo_detections(self, _msg: String):
         self.last_yolo_time = self.get_clock().now()
 
@@ -466,6 +654,33 @@ class MissionManagerNode(Node):
 
     def on_camera_info(self, _msg: CameraInfo):
         self.last_camera_info_time = self.get_clock().now()
+
+    def _set_p3_precheck_subscriptions(self, active):
+        """Idempotently own the high-rate P3 precheck sensor inputs."""
+        if active:
+            if self.zed_image_sub is None:
+                self.zed_image_sub = self.create_subscription(
+                    Image, Topics.ZED_IMAGE, self.on_zed_image,
+                    SENSOR_QOS, callback_group=self.cb_sensors)
+            if self.camera_info_sub is None:
+                self.camera_info_sub = self.create_subscription(
+                    CameraInfo, Topics.ZED_CAMERA_INFO, self.on_camera_info,
+                    SENSOR_QOS, callback_group=self.cb_sensors)
+            return
+        if self.zed_image_sub is not None:
+            self.destroy_subscription(self.zed_image_sub)
+            self.zed_image_sub = None
+        if self.camera_info_sub is not None:
+            self.destroy_subscription(self.camera_info_sub)
+            self.camera_info_sub = None
+        self.last_zed_time = None
+        self.last_camera_info_time = None
+
+    def on_filtered_obstacle_cloud(self, _msg: PointCloud2):
+        self.last_p2_obstacle_time = self.get_clock().now()
+
+    def on_p2_obstacle_output(self, _msg: LaserScan):
+        self.last_p2_obstacle_output_time = self.get_clock().now()
 
     # ======================================================================
     # SERVISLER
@@ -522,10 +737,19 @@ class MissionManagerNode(Node):
 
     def _ensure_avoidance(self):
         if (self._avoid_desired is None or
-                self._avoid_applied == self._avoid_desired or
-                self._avoid_future is not None):
+                self._avoid_applied == self._avoid_desired):
             return
         now = self.get_clock().now()
+        if self._avoid_future is not None:
+            # Yanit gelmeyen tek bir istek tum yaris boyunca engel akisini
+            # sessizce kapatmasin: zaman asiminda istegi birak ve yenile.
+            if not self._service_call_expired(self._avoid_last_cmd_time, now):
+                return
+            self._avoid_future.cancel()
+            self._avoid_future = None
+            self.get_logger().error(
+                'obstacle_bridge/enable yaniti gelmedi '
+                f'({self.service_response_timeout_s:.1f}s); istek yenileniyor')
         if self._avoid_last_cmd_time is not None:
             elapsed = (now - self._avoid_last_cmd_time).nanoseconds / 1e9
             if elapsed < self.mode_retry_period:
@@ -545,7 +769,17 @@ class MissionManagerNode(Node):
             lambda future: self._on_avoidance_result(future, requested)
         )
 
+    def _service_call_expired(self, sent_at, now):
+        """Bekleyen bir SetBool isteginin yanitsiz kaldigini bildir."""
+        if sent_at is None:
+            return True
+        return ((now - sent_at).nanoseconds / 1e9 >=
+                self.service_response_timeout_s)
+
     def _on_avoidance_result(self, future, requested):
+        # Zaman asimindan sonra gelen gec yanit, yeni istegi iptal etmesin.
+        if self._avoid_future is not future:
+            return
         self._avoid_future = None
         try:
             response = future.result()
@@ -570,10 +804,18 @@ class MissionManagerNode(Node):
 
     def _ensure_kamikaze(self):
         if (self._kamikaze_desired is None or
-                self._kamikaze_applied == self._kamikaze_desired or
-                self._kamikaze_future is not None):
+                self._kamikaze_applied == self._kamikaze_desired):
             return
         now = self.get_clock().now()
+        if self._kamikaze_future is not None:
+            if not self._service_call_expired(
+                    self._kamikaze_last_cmd_time, now):
+                return
+            self._kamikaze_future.cancel()
+            self._kamikaze_future = None
+            self.get_logger().error(
+                'kamikaze/enable yaniti gelmedi '
+                f'({self.service_response_timeout_s:.1f}s); istek yenileniyor')
         if self._kamikaze_last_cmd_time is not None:
             elapsed = (now - self._kamikaze_last_cmd_time).nanoseconds / 1e9
             if elapsed < self.mode_retry_period:
@@ -594,6 +836,8 @@ class MissionManagerNode(Node):
         )
 
     def _on_kamikaze_result(self, future, requested):
+        if self._kamikaze_future is not future:
+            return
         self._kamikaze_future = None
         try:
             response = future.result()
@@ -620,12 +864,17 @@ class MissionManagerNode(Node):
         missing = []
         if MAVROS_AVAILABLE and not self.mavros_connected:
             missing.append('MAVROS baglantisi')
-        if self.require_target_color and self.target_color == TargetColor.UNKNOWN:
+        if self.require_target_color and not self._target_color_ready():
             missing.append('hedef renk')
         if self.require_gps and not self.gps_valid:
             missing.append('gecerli GPS')
-        if self.require_mission and self.parkur2_last_wp not in self.wp_targets:
-            missing.append(f'yuklu gorev/WP{self.parkur2_last_wp}')
+        if self.require_mission and not self.mission_valid:
+            missing.append('yuklu gorev/' + self.mission_detail)
+        elif self.require_mission and not self._mission_fresh():
+            missing.append('yuklu gorev/stale')
+        if (self.require_mission and self.mission_valid and
+                not self.mission_at_start):
+            missing.append('mission_not_at_start')
         if self.require_companion_nodes:
             available = {name.lstrip('/') for name in self.get_node_names()}
             absent = [
@@ -638,8 +887,8 @@ class MissionManagerNode(Node):
 
     def _set_mode(self, mode: str):
         """State girisinde sinirli sureli ve sinirli sayida mod istegi baslat."""
-        if (not self.manage_flight_mode or not mode or
-                self.operator_override):
+        if not mode_request_allowed(
+                self.manage_flight_mode, mode, self.operator_override):
             return
         now = self.get_clock().now()
         self._mode_desired = mode.upper()
@@ -657,10 +906,13 @@ class MissionManagerNode(Node):
                 self.get_clock().now() >= self._mode_grace_until)
 
     def _mode_allowed_in_state(self, mode):
-        if self.state in (
-                MissionState.STATE_HOLD_OR_SAFE_PAUSE,
-                MissionState.STATE_PARKUR3_PRECHECK):
+        if self.state == MissionState.STATE_HOLD_OR_SAFE_PAUSE:
             return mode == 'HOLD'
+        if self.state == MissionState.STATE_PARKUR3_PRECHECK:
+            return mode == ('GUIDED' if self.p3_guided_handshake_started
+                            else 'HOLD')
+        if self.state == MissionState.STATE_PARKUR3_GUIDED_READY:
+            return mode == 'GUIDED'
         return False
 
     def _clear_mode_tracking(self):
@@ -672,9 +924,60 @@ class MissionManagerNode(Node):
         self._mode_last_cmd_time = None
         self._mode_retry_count = 0
 
+    def _reset_mission_session(self):
+        """Return companion-owned latches to BOOT after a physical disarm."""
+        self.state = MissionState.STATE_BOOT
+        self.parkur = 0
+        self.last_reached_wp = -1
+        self.current_wp = 0
+        self.reached_seqs.clear()
+        self.operator_override = False
+        self.motion_allowed = False
+        self.precheck_passed = False
+        self.target_color_locked = False
+        self.transition_reason = 'disarm_edge_session_reset'
+        self._clear_mode_tracking()
+
+        self.dist_to_wp5 = None
+        self.mission_at_start = mission_at_start(self.mission_current_seq)
+        self.p2_finish_candidate_time = None
+        self.p2_finish_candidate = False
+        self.p2_finish_confirmed = False
+        self.p2_target_issued = False
+        self.last_p2_target_publish_time = None
+        self.last_p2_obstacle_time = None
+        self.p2_obstacle_authority_start = None
+        self.last_p2_obstacle_output_time = None
+        self.p2_target_authority_ready = False
+        self.p2_blocking_reason = 'wrong_state'
+        self.p2_critical_fault = False
+        self.safe_pause_start_time = None
+
+        self.parkur3_enter_time = None
+        self.p3_guided_handshake_started = False
+        self.p3_guidance_state = ''
+        self.p3_abort_reason = ''
+        self.last_p3_readiness_time = None
+        self.p3_readiness_bench_ready = False
+        self.p3_readiness_field_ready = False
+        self.p3_readiness_mode_valid = False
+        self.last_p3_motion_status_time = None
+        self.p3_motion_unblocked = False
+        self.p3_motion_enable_requested = False
+        self.p3_motion_command_allowed = False
+        self.p3_critical_fault = False
+
+        if hasattr(self, 'zed_image_sub'):
+            self._set_p3_precheck_subscriptions(False)
+        self._set_avoidance(False)
+        self._set_kamikaze(False)
+        self.get_logger().info(
+            'Mission session reset: armed->disarmed; yeni ARM+AUTO bekleniyor')
+
     def _ensure_flight_mode(self):
         """Yalniz aktif state-giris penceresinde bounded retry yap."""
-        if (not self.manage_flight_mode or self._mode_desired is None or
+        if (not self.manage_flight_mode or not self.mavros_connected or
+                self._mode_desired is None or
                 self.operator_override or self._mode_confirmed):
             return
         if not MAVROS_AVAILABLE or self.cli_set_mode is None:
@@ -684,18 +987,24 @@ class MissionManagerNode(Node):
             return
         now = self.get_clock().now()
         elapsed_total = (now - self._mode_request_start_time).nanoseconds / 1e9
-        if (elapsed_total > self.hold_confirm_timeout_s or
-                self._mode_retry_count >= self.mode_command_max_retries):
+        since_last = None
+        if self._mode_last_cmd_time is not None:
+            since_last = (
+                now - self._mode_last_cmd_time).nanoseconds / 1e9
+        if not mode_retry_allowed(
+                connected=self.mavros_connected,
+                elapsed_s=elapsed_total,
+                timeout_s=self.hold_confirm_timeout_s,
+                retry_count=self._mode_retry_count,
+                max_retries=self.mode_command_max_retries,
+                since_last_s=since_last,
+                retry_interval_s=self.mode_command_timeout_s):
             self.get_logger().error(
                 f'Mod istegi sinirina ulasildi: {self._mode_desired}; '
                 f'deneme={self._mode_retry_count}, sure={elapsed_total:.1f}s. '
                 'State guvenli sekilde bekliyor.',
                 throttle_duration_sec=5.0)
             return
-        if self._mode_last_cmd_time is not None:
-            elapsed = (now - self._mode_last_cmd_time).nanoseconds / 1e9
-            if elapsed < self.mode_command_timeout_s:
-                return
         if not self.cli_set_mode.service_is_ready():
             return
         req = SetMode.Request()
@@ -715,6 +1024,14 @@ class MissionManagerNode(Node):
             return
         old = self.state
         self.state = new_state
+        if (old == MissionState.STATE_PARKUR2 and new_state not in (
+                MissionState.STATE_PARKUR2_FINISH_DETECTED,
+                MissionState.STATE_HOLD_OR_SAFE_PAUSE)):
+            # Obstacle transport belongs only to the P2 sensor lifecycle.
+            self._set_avoidance(False)
+        if hasattr(self, 'zed_image_sub'):
+            self._set_p3_precheck_subscriptions(
+                p3_precheck_sensor_required(new_state))
         self.transition_reason = reason or (
             f'{self._state_name(old)}->{self._state_name(new_state)}')
 
@@ -727,12 +1044,26 @@ class MissionManagerNode(Node):
         elif new_state == MissionState.STATE_PARKUR2:
             self.parkur = 2
             self._set_mode(self.parkur2_mode)   # AUTO + BendyRuler
-            self._set_avoidance(True)         # BendyRuler beslemesi acilir
+            # Sensor transport is independent of movement authority.  Start
+            # feeding FCU obstacle data immediately in P2; WP5 target authority
+            # remains fail-closed until actual GUIDED is confirmed.
+            self._set_avoidance(True)
             self._set_kamikaze(False)
+            self.p2_finish_candidate = False
+            self.p2_finish_confirmed = False
+            self.p2_target_issued = False
+            self.last_p2_obstacle_time = None
+            self.p2_obstacle_authority_start = self.get_clock().now()
+            self.last_p2_obstacle_output_time = None
+            self.p2_critical_fault = False
         elif new_state == MissionState.STATE_PARKUR2_FINISH_DETECTED:
             self.parkur = 2
             self.motion_allowed = False
             self.precheck_passed = False
+            self.p2_target_issued = False
+            self.p2_target_authority_ready = False
+            self.last_p2_target_publish_time = None
+            self.p2_blocking_reason = 'p2_finish_detected'
             self._set_kamikaze(False)
         elif new_state == MissionState.STATE_HOLD_OR_SAFE_PAUSE:
             self.parkur = 2
@@ -746,6 +1077,37 @@ class MissionManagerNode(Node):
             self.motion_allowed = False
             self.precheck_passed = False
             self._clear_mode_tracking()
+            self._set_avoidance(False)
+            self._set_kamikaze(False)
+            self.p3_guided_handshake_started = False
+            self.p3_critical_fault = False
+        elif new_state == MissionState.STATE_PARKUR3_GUIDED_READY:
+            self.parkur = 3
+            self.motion_allowed = False
+            self._set_avoidance(False)
+            self._set_kamikaze(False)
+        elif new_state in (
+                MissionState.STATE_PARKUR3_SEARCH,
+                MissionState.STATE_PARKUR3_ALIGN,
+                MissionState.STATE_PARKUR3_ATTACK,
+                MissionState.STATE_PARKUR3_REACQUIRE,
+                MissionState.STATE_PARKUR3_TERMINAL_ATTACK):
+            self.parkur = 3
+            self.motion_allowed = False  # production safety default
+            self._set_mode(self.parkur3_mode)
+            self._set_avoidance(False)
+            self._set_kamikaze(False)
+        elif new_state == MissionState.STATE_PARKUR3_IMPACT_CONFIRMED:
+            self.parkur = 3
+            self.motion_allowed = False
+            self._set_kamikaze(False)
+            self._set_mode('HOLD')
+        elif new_state in (
+                MissionState.STATE_PARKUR3_ABORT,
+                MissionState.STATE_DONE_HOLD):
+            self.parkur = 3
+            self.motion_allowed = False
+            self._set_mode('HOLD')
             self._set_avoidance(False)
             self._set_kamikaze(False)
         elif new_state == MissionState.STATE_PARKUR3:
@@ -785,6 +1147,13 @@ class MissionManagerNode(Node):
             MissionState.STATE_PARKUR3_TARGET_LOST: 'PARKUR3_TARGET_LOST',
             MissionState.STATE_PARKUR3_FINISHED: 'PARKUR3_FINISHED',
             MissionState.STATE_DONE_HOLD: 'DONE_HOLD',
+            MissionState.STATE_PARKUR3_SEARCH: 'PARKUR3_SEARCH',
+            MissionState.STATE_PARKUR3_ALIGN: 'PARKUR3_ALIGN',
+            MissionState.STATE_PARKUR3_ATTACK: 'PARKUR3_ATTACK',
+            MissionState.STATE_PARKUR3_REACQUIRE: 'PARKUR3_REACQUIRE',
+            MissionState.STATE_PARKUR3_TERMINAL_ATTACK: 'PARKUR3_TERMINAL_ATTACK',
+            MissionState.STATE_PARKUR3_IMPACT_CONFIRMED: 'PARKUR3_IMPACT_CONFIRMED',
+            MissionState.STATE_PARKUR3_ABORT: 'PARKUR3_ABORT',
         }.get(s, '?')
 
     # ======================================================================
@@ -794,14 +1163,13 @@ class MissionManagerNode(Node):
         if self.emergency and self.state != MissionState.STATE_EMERGENCY:
             self._transition_to(MissionState.STATE_EMERGENCY)
 
-        # PRX1_TYPE=MAVLink iken ArduPilot pre-arm kontrolu engel verisi ister.
-        # READY asamasinda akisi ac; ARM+AUTO ile P1'e gecince yeniden kapatilir.
-        if (self.enable_avoidance_during_prearm and
-                self.state in (
-                    MissionState.STATE_BOOT,
-                    MissionState.STATE_READY,
-                )):
-            self._set_avoidance(True)
+        # P2 obstacle injection tek authority sahibidir. BOOT/READY/P1/P3'te
+        # stale barrier dahil /mavros/obstacle/send akisi authoritative olamaz.
+        if self.state not in (
+                MissionState.STATE_PARKUR2,
+                MissionState.STATE_PARKUR2_FINISH_DETECTED,
+                MissionState.STATE_HOLD_OR_SAFE_PAUSE):
+            self._set_avoidance(False)
 
         # Istenen ucus modu tutmadiysa yeniden dene (call_async gonder-unut).
         self._ensure_flight_mode()
@@ -819,7 +1187,11 @@ class MissionManagerNode(Node):
 
         elif self.state == MissionState.STATE_READY:
             # START = arac arm + AUTO mod (sartname: baslat komutu YKI/RC'den).
-            started = self.armed and (self.flight_mode.upper() == 'AUTO')
+            started = mission_start_allowed(
+                armed=self.armed, actual_mode=self.flight_mode,
+                at_start=self.mission_at_start,
+                target_color_required=self.require_target_color,
+                target_color_ready=self._target_color_ready())
             if not MAVROS_AVAILABLE:
                 started = False  # MAVROS yoksa otomatik baslama; SetParkur ile test et
             if self.auto_start and started:
@@ -827,13 +1199,35 @@ class MissionManagerNode(Node):
 
         elif self.state == MissionState.STATE_PARKUR1:
             self.current_wp = min(self.last_reached_wp + 1, self.parkur1_last_wp)
-            if self.last_reached_wp >= self.parkur1_last_wp:
+            if (self.mavros_connected and self._mission_fresh() and
+                    self.flight_mode.upper() == self.parkur1_mode.upper() and
+                    self.parkur1_last_wp in self.reached_seqs):
                 self._transition_to(MissionState.STATE_PARKUR2)
 
         elif self.state == MissionState.STATE_PARKUR2:
             self.current_wp = self.parkur2_last_wp
+            if self._avoid_desired is not True:
+                self.p2_obstacle_authority_start = self.get_clock().now()
+                self.last_p2_obstacle_time = None
+            self._set_avoidance(True)
+            if critical_heartbeat_stale(
+                    active=self.p2_target_issued,
+                    age_s=self._age(self.last_p2_obstacle_output_time),
+                    timeout_s=self.p2_obstacle_output_timeout_s):
+                self.p2_critical_fault = True
+                self.p2_blocking_reason = 'critical_obstacle_output_stale'
+                self._transition_to(
+                    MissionState.STATE_HOLD_OR_SAFE_PAUSE,
+                    'P2 CRITICAL: obstacle output heartbeat stale')
+                self._publish_state()
+                return
             self._parkur2_navigate()
-            finish_candidate = self.mavros_connected and self._parkur2_arrived()
+            finish_candidate = (
+                self.mavros_connected and
+                self.flight_mode.upper() == self.parkur2_mode.upper() and
+                self.p2_target_issued and
+                self._parkur2_arrived())
+            self.p2_finish_candidate = bool(finish_candidate)
             if finish_candidate:
                 if self.p2_finish_candidate_time is None:
                     self.p2_finish_candidate_time = self.get_clock().now()
@@ -841,6 +1235,7 @@ class MissionManagerNode(Node):
                     self.get_clock().now() - self.p2_finish_candidate_time
                 ).nanoseconds / 1e9
                 if elapsed >= self.p2_finish_confirm_s:
+                    self.p2_finish_confirmed = True
                     gps_note = (
                         'GPS valid/fresh' if self._gps_fresh()
                         else 'GPS gecersiz/stale')
@@ -860,13 +1255,20 @@ class MissionManagerNode(Node):
             if self.flight_mode.upper() == 'HOLD':
                 if self.safe_pause_start_time is None:
                     self.safe_pause_start_time = self.get_clock().now()
+                    # Vehicle stationary: stop injection, then let the FCU OA
+                    # database expire before P3 may acquire GUIDED authority.
+                    self._set_avoidance(False)
                 elapsed = (
                     self.get_clock().now() - self.safe_pause_start_time
                 ).nanoseconds / 1e9
-                if elapsed >= self.safe_pause_s:
+                clear_wait = max(
+                    self.safe_pause_s, self.p2_obstacle_clear_wait_s)
+                if (elapsed >= clear_wait and
+                        self._avoid_applied is False):
                     self._transition_to(
                         MissionState.STATE_PARKUR3_PRECHECK,
-                        f'HOLD {elapsed:.1f}s dogrulandi; Parkur-3 precheck')
+                        f'HOLD/OA-clear {elapsed:.1f}s dogrulandi; '
+                        'Parkur-3 precheck')
             else:
                 self.safe_pause_start_time = None
 
@@ -876,13 +1278,98 @@ class MissionManagerNode(Node):
             self.precheck_passed = all(checks.values())
             failed = [name for name, passed in checks.items() if not passed]
             self.precheck_detail = (
-                'PRECHECK PASSED (Asama-2: otomatik gecis/hareket yok)'
+                'PRECHECK PASSED (HSV-only; motion safety gate kapali)'
                 if self.precheck_passed
                 else 'PRECHECK bekliyor: ' + ','.join(failed))
             self.transition_reason = self.precheck_detail
             self.get_logger().info(
                 self.precheck_detail,
                 throttle_duration_sec=2.0)
+            readiness_fresh = (
+                self._age(self.last_p3_readiness_time) <=
+                self.p3_readiness_timeout_s)
+            pre_mode_readiness_ok = (
+                readiness_fresh and self.p3_readiness_bench_ready)
+            if (self.precheck_passed and pre_mode_readiness_ok and
+                    self.p3_guidance_state == 'PARKUR3_SEARCH' and
+                    not self.p3_guided_handshake_started):
+                self.p3_guided_handshake_started = True
+                self._set_mode(self.parkur3_mode)
+                self.transition_reason = 'P3 readiness; GUIDED confirmation bekleniyor'
+            if (self.p3_guided_handshake_started and
+                    self._p3_release_readiness_ok() and
+                    self.p3_readiness_mode_valid and
+                    self.flight_mode.upper() == self.parkur3_mode.upper() ==
+                    'GUIDED'):
+                self._transition_to(
+                    MissionState.STATE_PARKUR3_GUIDED_READY,
+                    'P3 GUIDED actual mode/readiness confirmed')
+
+        elif self.state == MissionState.STATE_PARKUR3_GUIDED_READY:
+            readiness_ok = (
+                self._p3_release_readiness_ok() and
+                self.p3_readiness_mode_valid)
+            if (readiness_ok and self.flight_mode.upper() == 'GUIDED' and
+                    self.p3_guidance_state == 'PARKUR3_SEARCH'):
+                self._transition_to(
+                    MissionState.STATE_PARKUR3_SEARCH,
+                    'P3 GUIDED_READY; SEARCH authority released')
+
+        elif self.state in (
+                MissionState.STATE_PARKUR3_SEARCH,
+                MissionState.STATE_PARKUR3_ALIGN,
+                MissionState.STATE_PARKUR3_ATTACK,
+                MissionState.STATE_PARKUR3_REACQUIRE,
+                MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+                MissionState.STATE_PARKUR3_IMPACT_CONFIRMED):
+            if (self._p3_race_authority_requested() and
+                    not self._p3_release_readiness_ok()):
+                self.p3_critical_fault = True
+                self._transition_to(
+                    MissionState.STATE_PARKUR3_ABORT,
+                    'P3 CRITICAL: runtime readiness lost')
+                self._publish_state()
+                return
+            if critical_heartbeat_stale(
+                    active=(self.state !=
+                            MissionState.STATE_PARKUR3_IMPACT_CONFIRMED),
+                    age_s=self._age(self.last_p3_motion_status_time),
+                    timeout_s=0.5):
+                self.p3_critical_fault = True
+                self._transition_to(
+                    MissionState.STATE_PARKUR3_ABORT,
+                    'P3 CRITICAL: motion adapter heartbeat stale')
+                self._publish_state()
+                return
+            mapping = {
+                'PARKUR3_SEARCH': MissionState.STATE_PARKUR3_SEARCH,
+                'PARKUR3_ALIGN': MissionState.STATE_PARKUR3_ALIGN,
+                'PARKUR3_ATTACK': MissionState.STATE_PARKUR3_ATTACK,
+                'PARKUR3_REACQUIRE': MissionState.STATE_PARKUR3_REACQUIRE,
+                'PARKUR3_TERMINAL_ATTACK': MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+                'PARKUR3_IMPACT_CONFIRMED': MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+                'DONE_HOLD': MissionState.STATE_DONE_HOLD,
+                'PARKUR3_ABORT': MissionState.STATE_PARKUR3_ABORT,
+            }
+            desired = mapping.get(self.p3_guidance_state)
+            if self.state == MissionState.STATE_PARKUR3_IMPACT_CONFIRMED:
+                desired = (
+                    MissionState.STATE_DONE_HOLD
+                    if p3_done_hold_allowed(
+                        impact_confirmed=True,
+                        guidance_done=(self.p3_guidance_state == 'DONE_HOLD'),
+                        actual_mode=self.flight_mode)
+                    else None)
+            if desired is not None and desired != self.state:
+                self._transition_to(desired, 'HSV guidance: ' + self.p3_guidance_state)
+
+        elif self.state == MissionState.STATE_PARKUR3_ABORT:
+            # Abort is latched. HOLD is requested on entry.
+            pass
+
+        elif self.state == MissionState.STATE_DONE_HOLD:
+            # Terminal state: explicit restart/reset is required for a new mission.
+            pass
 
         elif self.state == MissionState.STATE_PARKUR3:
             if self.kamikaze_engaged:
@@ -905,6 +1392,69 @@ class MissionManagerNode(Node):
 
     def _gps_fresh(self):
         return self.gps_valid and self._age(self.last_gps_time) <= self.zed_timeout_s
+
+    def _target_color_ready(self):
+        return bool(
+            self.target_color in (
+                TargetColor.RED, TargetColor.GREEN, TargetColor.BLACK) and
+            self.servo8_valid and
+            self._age(self.last_servo8_time) <= self.servo8_timeout_s)
+
+    def _mission_fresh(self):
+        return (self.mission_valid and self.last_mission_time is not None and
+                self.mavros_connected)
+
+    def _p2_obstacle_fresh(self):
+        return (
+            self._avoid_applied is True and
+            self.p2_obstacle_authority_start is not None and
+            self.last_p2_obstacle_time is not None and
+            self.last_p2_obstacle_time >= self.p2_obstacle_authority_start and
+            self._age(self.last_p2_obstacle_time) <=
+            self.p2_obstacle_timeout_s)
+
+    def _p2_obstacle_output_fresh(self):
+        return (
+            self.last_p2_obstacle_output_time is not None and
+            self._age(self.last_p2_obstacle_output_time) <=
+            self.p2_obstacle_output_timeout_s)
+
+    def _p3_race_authority_requested(self):
+        return (self.p3_motion_enable_requested and
+                self.p3_motion_command_allowed)
+
+    def _p3_release_readiness_ok(self):
+        if self._age(self.last_p3_readiness_time) > self.p3_readiness_timeout_s:
+            return False
+        if self._p3_race_authority_requested():
+            return (
+                self._age(self.last_p3_motion_status_time) <= 0.5 and
+                self.p3_readiness_field_ready)
+        return self.p3_readiness_bench_ready
+
+    def _p2_authority(self):
+        target = self.wp_targets.get(self.parkur2_last_wp)
+        target_valid = (
+            target is not None and
+            coordinate_is_valid(float(target[0]), float(target[1])))
+        ready, reason = p2_target_authority(
+            in_parkur2=self.state == MissionState.STATE_PARKUR2,
+            connected=self.mavros_connected,
+            armed=self.armed,
+            mission_valid=self.mission_valid,
+            mission_session_valid=self._mission_fresh(),
+            guided_confirmed=(
+                self.flight_mode.upper() == self.parkur2_mode.upper() == 'GUIDED'),
+            send_target=self.p2_send_target,
+            setpoint_publish=self.enable_setpoint_publish,
+            operator_override=self.operator_override,
+            emergency=self.emergency,
+            target_valid=target_valid,
+            obstacle_fresh=self._p2_obstacle_fresh(),
+            obstacle_output_fresh=self._p2_obstacle_output_fresh())
+        self.p2_target_authority_ready = ready
+        self.p2_blocking_reason = reason
+        return ready
 
     def _precheck_status(self):
         return {
@@ -931,7 +1481,7 @@ class MissionManagerNode(Node):
         giderken ZED'den beslenen engellerden kacar. Biz sadece hedefi
         tazeleriz (GUIDED surekli hedef ister).
         """
-        if not self.p2_send_target or self.guided_target_pub is None:
+        if not self._p2_authority() or self.guided_target_pub is None:
             return
         target = self.wp_targets.get(self.parkur2_last_wp)
         if target is None:
@@ -951,15 +1501,19 @@ class MissionManagerNode(Node):
         msg.pose.position.altitude = float(self.p2_target_alt)
         msg.pose.orientation.w = 1.0
         self.guided_target_pub.publish(msg)
+        self.last_p2_target_publish_time = self.get_clock().now()
+        self.p2_target_issued = True
 
     def _parkur2_arrived(self) -> bool:
         """WP5'e varildi mi? GUIDED'de mission/reached tetiklenmez, mesafe olceriz."""
         # AUTO'da kalmayi secen kurulumlar icin wp_reached de kabul edilir.
-        if self.last_reached_wp >= self.parkur2_last_wp:
+        if not (self.mavros_connected and self._mission_fresh()):
+            return False
+        if self.parkur2_last_wp in self.reached_seqs:
             return True
 
         target = self.wp_targets.get(self.parkur2_last_wp)
-        if target is None or self.current_lat is None:
+        if target is None or self.current_lat is None or not self._gps_fresh():
             return False
 
         self.dist_to_wp5 = haversine_m(
@@ -995,12 +1549,91 @@ class MissionManagerNode(Node):
                 self.dist_to_wp5 is not None)
             else ''
         )
+        expected_mode = self._expected_mode_for_state()
+        mode_ok, mode_handshake = mode_handshake_status(
+            connected=self.mavros_connected,
+            actual_mode=self.flight_mode,
+            expected_mode=expected_mode,
+            operator_override=self.operator_override)
+        controller_owner = self._controller_owner(mode_ok)
+        p2_obstacle_authority = bool(
+            self._avoid_applied and
+            self.state == MissionState.STATE_PARKUR2)
+        p3_motion_authority = bool(
+            self.p3_motion_unblocked and
+            self._age(self.last_p3_motion_status_time) <= 0.5)
         msg.info = (
             f'{self._state_name(self.state)} '
             f'wp={self.current_wp}/{self.last_reached_wp} '
-            f'renk={COLOR_NAMES.get(self.target_color, "?")}{dist_text}'
+            f'renk={COLOR_NAMES.get(self.target_color, "?")}{dist_text} '
+            f'p2_expected={self.parkur2_mode.upper()} '
+            f'p2_mode_ok={self.flight_mode.upper() == self.parkur2_mode.upper()} '
+            f'p2_target_valid={self.parkur2_last_wp in self.wp_targets} '
+            f'p2_publish_enabled={p2_setpoint_allowed(self.p2_send_target, self.enable_setpoint_publish)} '  # noqa: E501
+            f'p2_authority={self.p2_target_authority_ready} '
+            f'p2_obstacle_fresh={self._p2_obstacle_fresh()} '
+            f'p2_finish_candidate={self.p2_finish_candidate} '
+            f'p2_finish_confirmed={self.p2_finish_confirmed} '
+            f'p2_block={self.p2_blocking_reason} '
+            f'expected_mode={expected_mode or "NONE"} '
+            f'mode_handshake={mode_handshake} '
+            f'controller_owner={controller_owner} '
+            f'p2_obstacle_authority={p2_obstacle_authority} '
+            f'p3_motion_authority={p3_motion_authority}'
         )
         self.state_pub.publish(msg)
+
+    def _expected_mode_for_state(self):
+        if self.state in (MissionState.STATE_READY,
+                          MissionState.STATE_PARKUR1):
+            return self.parkur1_mode.upper()
+        if self.state == MissionState.STATE_PARKUR2:
+            return self.parkur2_mode.upper()
+        if self.state in (
+                MissionState.STATE_PARKUR2_FINISH_DETECTED,
+                MissionState.STATE_HOLD_OR_SAFE_PAUSE,
+                MissionState.STATE_PARKUR3_PRECHECK,
+                MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+                MissionState.STATE_DONE_HOLD,
+                MissionState.STATE_PARKUR3_ABORT):
+            if (self.state == MissionState.STATE_PARKUR3_PRECHECK and
+                    self.p3_guided_handshake_started):
+                return self.parkur3_mode.upper()
+            return 'HOLD'
+        if self.state in (
+                MissionState.STATE_PARKUR3_GUIDED_READY,
+                MissionState.STATE_PARKUR3_SEARCH,
+                MissionState.STATE_PARKUR3_ALIGN,
+                MissionState.STATE_PARKUR3_ATTACK,
+                MissionState.STATE_PARKUR3_REACQUIRE,
+                MissionState.STATE_PARKUR3_TERMINAL_ATTACK):
+            return self.parkur3_mode.upper()
+        return ''
+
+    def _controller_owner(self, mode_ok):
+        if self.state == MissionState.STATE_PARKUR1 and mode_ok:
+            return 'FCU_AUTO'
+        if (self.state == MissionState.STATE_PARKUR2 and mode_ok and
+                self.p2_target_authority_ready):
+            return 'P2_GUIDED_POSITION'
+        if self.state in (
+                MissionState.STATE_PARKUR2_FINISH_DETECTED,
+                MissionState.STATE_HOLD_OR_SAFE_PAUSE,
+                MissionState.STATE_PARKUR3_PRECHECK,
+                MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+                MissionState.STATE_DONE_HOLD,
+                MissionState.STATE_PARKUR3_ABORT) and mode_ok:
+            return 'SAFE_HOLD'
+        if (self.state in (
+                MissionState.STATE_PARKUR3_SEARCH,
+                MissionState.STATE_PARKUR3_ALIGN,
+                MissionState.STATE_PARKUR3_ATTACK,
+                MissionState.STATE_PARKUR3_REACQUIRE,
+                MissionState.STATE_PARKUR3_TERMINAL_ATTACK) and mode_ok and
+                self.p3_motion_unblocked and
+                self._age(self.last_p3_motion_status_time) <= 0.5):
+            return 'P3_GUIDED_VELOCITY'
+        return 'NONE'
 
 
 def main(args=None):

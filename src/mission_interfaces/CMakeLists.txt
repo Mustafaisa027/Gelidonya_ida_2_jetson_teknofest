@@ -17,6 +17,11 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/Servo8ColorStatus.msg"
   "msg/Parkur3SelectedDetection.msg"
   "msg/Parkur3GuidanceStatus.msg"
+  "msg/Parkur3MotionStatus.msg"
+  "msg/Parkur3FcuFeedback.msg"
+  "msg/Parkur3Readiness.msg"
+  "msg/ArduRoverEkfStatus.msg"
+  "msg/ObstacleFilterStatus.msg"
   "srv/SetTargetColor.srv"
   "srv/SetParkur.srv"
   DEPENDENCIES std_msgs builtin_interfaces

@@ -8,18 +8,24 @@ import numpy as np
 from mission_control.parkur3_guidance_node import (
     Detection,
     DetectionStampMatcher,
+    FreshnessGrace,
     Parkur3GuidanceNode,
     canonical_class,
+    confirmation_count_for_color,
     estimate_bbox_depth,
     filter_yaw,
     gated_debug_command,
     proposed_debug_command,
     select_target_detection,
     TargetConfirmationTracker,
+    target_side_from_center,
     confirmed_dry_run_command,
     depth_consistency,
     evaluate_diagnostic_simulation_gate,
     evaluate_real_motion_readiness,
+    effective_visual_lock,
+    hsv_heartbeat_is_fresh,
+    select_conflicting_color_detection,
     SimulatedP3StateMachine,
     yaw_error_from_camera,
 )
@@ -93,6 +99,55 @@ def test_matched_no_detection_is_delivered_as_real_frame():
     assert status.state == 'TARGET_TEMPORARILY_LOST'
 
 
+def test_hsv_heartbeat_is_fresh_without_target_payload():
+    assert hsv_heartbeat_is_fresh(
+        receipt_age_s=0.10, frame_age_s=0.12, timeout_s=1.5,
+        detection_fresh=False)
+
+
+def test_normal_8_to_10_hz_heartbeat_and_bounded_jitter_stay_fresh():
+    for age_s in (0.10, 0.125, 0.25, 0.75, 1.49):
+        assert hsv_heartbeat_is_fresh(
+            age_s, age_s, timeout_s=1.5, detection_fresh=False)
+    guard = FreshnessGrace(1.5)
+    assert guard.update(True, 10.0) == (True, 0.0)
+    tolerated, elapsed = guard.update(False, 10.1)
+    assert tolerated and elapsed == 0.0
+    tolerated, elapsed = guard.update(False, 11.4)
+    assert tolerated and math.isclose(elapsed, 1.3)
+
+
+def test_transient_hsv_stale_recovers_but_prolonged_loss_fails_closed():
+    guard = FreshnessGrace(1.5)
+    assert guard.update(False, 19.0) == (False, 0.0)
+    guard.update(True, 20.0)
+    assert guard.update(False, 21.6)[0]
+    assert guard.update(True, 22.0) == (True, 0.0)
+    assert guard.stale_since_s is None
+    assert guard.update(False, 23.6)[0]
+    tolerated, elapsed = guard.update(False, 25.2)
+    assert not tolerated
+    assert math.isclose(elapsed, 1.6)
+
+
+def test_fresh_detection_pair_cannot_report_contradictory_hsv_stale():
+    assert hsv_heartbeat_is_fresh(
+        receipt_age_s=math.inf, frame_age_s=math.inf, timeout_s=1.5,
+        detection_fresh=True)
+
+
+def test_hsv_freshness_uses_ros_clock_callbacks_not_monotonic_clock():
+    source = Path(inspect.getsourcefile(Parkur3GuidanceNode)).read_text(
+        encoding='utf-8')
+    callback = source[source.index('    def on_detection_stamp'):
+                      source.index('    def on_detections')]
+    publish = source[source.index('    def publish_debug'):]
+    assert 'self.get_clock().now()' in callback
+    assert 'time.monotonic' not in callback
+    assert 'hsv_heartbeat_age = self._age' in publish
+    assert 'hsv_last_frame_age = self._source_age' in publish
+
+
 def test_callback_order_produces_identical_three_frame_confirmation():
     def confirm(order):
         matcher = DetectionStampMatcher(timeout_s=0.25)
@@ -163,9 +218,10 @@ def test_guidance_search_parameters_are_declared_before_access():
     assert accessed_parameters <= defaults.keys()
 
 
-def det(cx=50, cy=50, width=40, height=40, confidence=0.8):
+def det(cx=50, cy=50, width=40, height=40, confidence=0.8,
+        class_name='red buoy'):
     return Detection(
-        class_name='red buoy', confidence=confidence,
+        class_name=class_name, confidence=confidence,
         x1=cx - width / 2, y1=cy - height / 2,
         x2=cx + width / 2, y2=cy + height / 2)
 
@@ -378,6 +434,59 @@ def test_three_matching_detections_and_depths_confirm_target():
     assert math.isclose(status.depth_median_m, 4.0)
 
 
+def test_guidance_confirmation_count_is_color_specific():
+    assert confirmation_count_for_color('red', 3, 4) == 3
+    assert confirmation_count_for_color('red buoy', 3, 4) == 3
+    assert confirmation_count_for_color('green', 3, 4) == 3
+    assert confirmation_count_for_color('green buoy', 3, 4) == 3
+    assert confirmation_count_for_color('black', 3, 4) == 4
+    assert confirmation_count_for_color('black buoy', 3, 4) == 4
+
+
+def test_guidance_target_side_contract_for_left_center_and_right():
+    assert target_side_from_center(500, 640, 40) == 'left'
+    assert target_side_from_center(620, 640, 40) == 'center'
+    assert target_side_from_center(780, 640, 40) == 'right'
+
+
+def test_guidance_black_requires_four_valid_detection_depth_samples():
+    subject = tracker(required_count=4)
+    for index in range(3):
+        status = subject.observe(
+            det(class_name='black'), 4.0, 10.0 + index * 0.3,
+            depth_stamp_s=20.0 + index * 0.3)
+        assert status.count == index + 1
+        assert not status.confirmed
+    status = subject.observe(
+        det(class_name='black'), 4.0, 10.9, depth_stamp_s=20.9)
+    assert status.count == 4
+    assert status.confirmed
+
+
+def test_guidance_red_and_green_confirm_with_three_valid_samples():
+    for class_name in ('red', 'green'):
+        subject = tracker(required_count=confirmation_count_for_color(
+            class_name, 3, 4))
+        status = None
+        for index in range(3):
+            status = subject.observe(
+                det(class_name=class_name), 4.0, 30.0 + index * 0.3,
+                depth_stamp_s=40.0 + index * 0.3)
+        assert status.count == 3
+        assert status.confirmed
+
+
+def test_changing_guidance_threshold_clears_prior_confirmation_history():
+    subject = tracker(required_count=3)
+    assert observe_series(subject, [4.0, 4.0, 4.0]).confirmed
+    subject.set_required_count(4, 'black_selected')
+    status = subject.status(11.0)
+    assert subject.required_count == 4
+    assert status.count == 0
+    assert not status.confirmed
+    assert status.loss_reason == 'black_selected'
+
+
 def test_confirmed_fixed_target_stays_confirmed_for_ten_seconds():
     subject = tracker()
     status = None
@@ -403,23 +512,23 @@ def test_confirmed_target_does_not_reset_when_window_age_expires():
     assert status.confirmed
 
 
-def test_confirmed_target_resets_to_one_when_gap_exceeds_limit():
+def test_confirmed_target_is_not_forced_through_acquisition_after_fresh_gap():
     subject = tracker(max_gap_s=0.8)
     observe_series(subject, [4.0, 4.0, 4.0])
     status = subject.observe(
         det(), 4.0, 11.5, depth_stamp_s=21.5)
-    assert status.count == 1
-    assert not status.confirmed
-    assert status.loss_reason == 'confirmation_window_expired'
+    assert status.count == 3
+    assert status.confirmed
 
 
-def test_confirmed_target_resets_on_new_inconsistent_depth():
+def test_confirmed_visual_lock_survives_inconsistent_depth_but_marks_it_unsafe():
     subject = tracker()
     observe_series(subject, [4.0, 4.0, 4.0])
     status = subject.observe(
         det(), 8.0, 10.9, depth_stamp_s=20.9)
-    assert status.count == 1
-    assert not status.confirmed
+    assert status.count == 3
+    assert status.confirmed
+    assert not status.depth_consistent
     assert status.loss_reason == 'depth_inconsistent'
 
 
@@ -458,6 +567,73 @@ def test_small_bbox_motion_preserves_confirmation_history():
         centers=[(50, 50), (54, 51), (58, 52)])
     assert status.confirmed
     assert status.count == 3
+
+
+def test_confirmed_green_lock_tracks_smooth_motion_from_x850_to_x650():
+    subject = tracker()
+    for index, center_x in enumerate((850, 845, 840)):
+        status = subject.observe(
+            det(cx=center_x, cy=360, width=120, height=180,
+                class_name='green'),
+            1.65, 10.0 + index * 0.2, 20.0 + index * 0.2)
+    assert status.confirmed
+    for index, center_x in enumerate(range(820, 649, -20), start=3):
+        status = subject.observe(
+            det(cx=center_x, cy=360, width=120, height=180,
+                class_name='green'),
+            1.65 - index * 0.01,
+            10.0 + index * 0.2, 20.0 + index * 0.2)
+        assert status.confirmed
+        assert status.state == 'TARGET_CONFIRMED'
+
+
+def test_confirmed_lock_allows_large_approach_scale_change_with_continuity():
+    subject = tracker()
+    for index in range(3):
+        status = subject.observe(
+            det(cx=650, cy=360, width=80, height=120,
+                class_name='green'),
+            2.0, 10.0 + index * 0.2, 20.0 + index * 0.2)
+    assert status.confirmed
+    # Area grows by > max_size_ratio while center continuity stays strong.
+    status = subject.observe(
+        det(cx=655, cy=365, width=160, height=240,
+            class_name='green'),
+        1.6, 10.6, 20.6)
+    assert status.confirmed
+    assert status.center_delta <= subject.max_center_delta
+
+
+def test_brief_depth_invalid_frames_preserve_visual_lock():
+    subject = tracker()
+    observe_series(subject, [1.6, 1.6, 1.6])
+    for stamp_s in (10.7, 10.9, 11.1):
+        status = subject.maintain_visual(det(), stamp_s)
+        assert status.confirmed
+    assert dry_command(
+        status.state, target=True, depth=False,
+        consistent=status.depth_consistent)[:2] == (0.0, 0.0)
+
+
+def test_wrong_color_cannot_maintain_confirmed_green_lock():
+    subject = tracker(reacquire_grace_s=0.5)
+    for index in range(3):
+        subject.observe(
+            det(class_name='green'), 1.6,
+            10.0 + index * 0.2, 20.0 + index * 0.2)
+    temporary = subject.maintain_visual(
+        det(class_name='red'), 10.7)
+    assert not temporary.confirmed
+    assert not effective_visual_lock(temporary)
+    assert temporary.loss_reason == 'wrong_class'
+
+
+def test_fresh_red_evidence_conflicts_with_requested_green():
+    detections = [det(class_name='red', confidence=0.74)]
+    conflict = select_conflicting_color_detection(
+        detections, 'green', 0.20)
+    assert canonical_class(conflict.class_name) == 'red'
+    assert select_target_detection(detections, 'green', 0.20) is None
 
 
 def test_single_miss_is_temporary_loss_and_stops_proposal():
@@ -523,6 +699,8 @@ def test_dry_run_and_send_velocity_safety_invariants():
     assert 'send_velocity: false' in yaml_text
     assert 'enable_motion: false' in yaml_text
     assert 'enable_setpoint_publish: false' in yaml_text
+    assert 'target_confirm_count: 3' in yaml_text
+    assert 'target_black_confirm_count: 4' in yaml_text
 
 
 def sim_machine():

@@ -7,12 +7,33 @@ ve hicbir hata almadan veri akmaz (ros2-robotics skill: topic-name-typo).
 Isimleri tek yerde tutup her yerde buradan import ederek bu sinifi engelliyoruz.
 """
 
+import rclpy
+from rclpy.executors import ExternalShutdownException
 from rclpy.qos import (
     QoSProfile,
     QoSReliabilityPolicy,
     QoSHistoryPolicy,
     QoSDurabilityPolicy,
 )
+
+
+def run_ros_node(node_factory, args=None):
+    """Spin one node and make SIGINT/already-shutdown cleanup idempotent."""
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = node_factory()
+        rclpy.spin(node)
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        try:
+            if node is not None:
+                node.destroy_node()
+        finally:
+            # Humble's try_shutdown() is explicitly idempotent. The signal
+            # handler may already have invalidated the default context.
+            rclpy.try_shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -25,6 +46,7 @@ class Topics:
 
     # Algilama (mevcut dugumler)
     ZED_CLOUD = '/zed/zed_node/point_cloud/cloud_registered'
+    FILTERED_OBSTACLE_CLOUD = '/perception/filtered_obstacle_cloud'
     ZED_IMAGE = '/zed/zed_node/rgb/color/rect/image'
     ZED_CAMERA_INFO = '/zed/zed_node/rgb/color/rect/camera_info'
     SERVO8_STATUS = '/servo8/status'
@@ -34,10 +56,15 @@ class Topics:
     AVOID_DECISION = '/obstacle_avoidance/decision'
 
     # YOLO / kamikaze
-    YOLO_DETECTIONS = '/yolo/detections'
-    YOLO_ANNOTATED = '/yolo/annotated_image'
+    HSV_DETECTIONS = '/hsv/detections'
+    HSV_ANNOTATED = '/hsv/annotated_image'
+    # Compatibility aliases for non-production legacy nodes only.
+    YOLO_DETECTIONS = HSV_DETECTIONS
+    YOLO_ANNOTATED = HSV_ANNOTATED
     IHA_TARGET_COLOR = '/iha/target_color'
     KAMIKAZE_STATUS = '/kamikaze/status'
+    PARKUR3_GUIDANCE_STATUS = '/parkur3/guidance_status'
+    PARKUR3_MOTION_STATUS = '/parkur3/motion_status'
 
     # MAVROS
     MAVROS_STATE = '/mavros/state'

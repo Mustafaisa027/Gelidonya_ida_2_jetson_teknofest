@@ -23,12 +23,14 @@ Düğümler ayağa kalkıyor mu, `ros2 node list` ile bak. Sorun yoksa devam.
    chmod +x ~/obstacle_map_ws/start_mission.sh
    ```
 
-2. Servisi kur ve etkinleştir:
+2. Eski task servislerini kapatıp production servisini kur ve etkinleştir:
    ```bash
+   sudo systemctl disable gelidonya-task2.service
+   sudo systemctl disable gelidonya-task-switcher.service
+   sudo systemctl disable gelidonya-task3.service
    sudo cp deploy/gelidonya-mission.service /etc/systemd/system/
    sudo systemctl daemon-reload
    sudo systemctl enable gelidonya-mission.service
-   sudo systemctl start gelidonya-mission.service
    ```
 
 3. Artık her boot'ta otomatik başlar. Yeniden başlatıp test et:
@@ -48,8 +50,8 @@ sudo systemctl disable gelidonya-mission # otomatik başlatmayı kapat
 
 ## Notlar
 
-- **Güvenli:** Düğümler boot'ta başlar ama görev, sen AUTO'ya alıp ARM edene
-  kadar STATE_READY'de bekler. Motor hareket etmez.
+- Production ve dry-run parametre profillerindeki physical command gate'leri
+  saha yetkilendirmesi yapılana kadar kapalı kalır.
 - Seri port izni gerekebilir: `sudo usermod -a -G dialout gelidonya_2` (bir kez).
 - ZED USB'nin hazır olması için `ExecStartPre=/bin/sleep 12` var; gerekiyorsa artır.
 - `nvpmodel -m 0` + `jetson_clocks` için start_mission.sh içindeki satırları aç

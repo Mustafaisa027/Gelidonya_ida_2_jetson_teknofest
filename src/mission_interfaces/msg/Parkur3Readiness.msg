@@ -1,0 +1,48 @@
+std_msgs/Header header
+
+bool bench_ready
+bool field_motion_ready
+bool field_test_runtime_validation_active
+bool runtime_validation_passed
+string[] runtime_validation_blocking_reasons
+
+bool mavros_connected
+bool fcu_state_fresh
+bool vehicle_armed
+string actual_mode
+string expected_mode
+bool expected_mode_valid
+
+bool fcu_feedback_fresh
+bool imu_fresh
+bool heading_fresh
+bool velocity_fresh
+bool guidance_fresh
+bool hsv_heartbeat_fresh
+bool target_contract_valid
+bool target_acquired
+
+bool estimator_health_available
+bool estimator_healthy
+bool estimator_health_fresh
+bool estimator_degraded
+float32 estimator_health_age
+uint16 estimator_flags
+float32 velocity_variance
+float32 pos_horiz_variance
+float32 compass_variance
+string estimator_blocking_reason
+bool outdoor_velocity_quality_validated
+bool gps_ekf_outdoor_validated
+bool estimator_health_contract_validated
+
+bool all_required_feedback_fresh
+bool mission_state_fresh
+string mission_state
+string guidance_state
+string diagnostic_guidance_state
+bool diagnostic_simulation_active
+bool state_consistent
+
+string[] bench_blocking_reasons
+string[] field_blocking_reasons

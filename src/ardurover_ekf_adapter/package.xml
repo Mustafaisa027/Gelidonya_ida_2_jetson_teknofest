@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>ardurover_ekf_adapter</name>
+  <version>0.0.0</version>
+  <description>Read-only ArduPilot EKF_STATUS_REPORT adapter for Parkur 3 readiness.</description>
+  <maintainer email="gelidonya_2@todo.todo">gelidonya_2</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>mavros_msgs</depend>
+  <depend>mavlink</depend>
+  <depend>mission_interfaces</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

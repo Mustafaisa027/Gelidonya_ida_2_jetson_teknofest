@@ -5,13 +5,13 @@ system_bringup.launch.py  —  TAM SİSTEM (Jetson Orin Nano'ya güç verince he
 Tek komutla İDA'nın tüm otonomi yığınını ayağa kaldırır:
   1. ZED2i sürücüsü (zed_wrapper)
   2. MAVROS (CUAV X7+ ↔ ROS2 köprüsü)
-  3. Görev düğümleri (mission_bringup: manager, kamikaze, iha_color, logger,
-     obstacle_bridge, zed_yolo)
+  3. TEKNOFEST görev düğümleri (mission_bringup: manager, Servo8, HSV,
+     Parkur2 perception, Parkur3 guidance/motion diagnostics, recording)
 
 Kullanım:
   ros2 launch mission_control system_bringup.launch.py
 
-Boot'ta otomatik başlatma için: deploy/gelidonya-mission.service (systemd).
+Tek boot owner: deploy/gelidonya-mission.service (systemd).
 
 Argümanlar:
   fcu_url       : MAVROS'un CUAV X7+'a bağlantısı (varsayilan USB)
@@ -27,11 +27,14 @@ use_zed:=false / use_mavros:=false ile kapatıp ayrı başlat.
 """
 
 import os
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     DeclareLaunchArgument,
     IncludeLaunchDescription,
+    OpaqueFunction,
+    SetLaunchConfiguration,
     TimerAction,
     LogInfo,
 )
@@ -40,6 +43,57 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+
+
+# Yaris gunu dogru profilin yuklenmesi tek bir arguman/ortam degiskenine
+# baglidir. systemd bunu profile:=${MISSION_PROFILE} ile gecer.
+# Burada yalniz uretim profilleri vardir. Teshis/dogrulama profilleri kendi
+# wrapper launch'lari uzerinden params_file'i acikca gecerek gelir.
+PROFILES = {
+    'workshop': 'mission_params.yaml',              # guvenli varsayilan
+    'race': 'mission_params_race_authorized.yaml',  # P2->P3 otonom gecis acik
+}
+
+
+def _authority_summary(params_path):
+    """Profilin gercek yetki bayraklarini yaml'dan oku (asla degistirme)."""
+    try:
+        with open(params_path, encoding='utf-8') as handle:
+            params = yaml.safe_load(handle) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        return f'params okunamadi: {exc}'
+    manager = params.get('mission_manager_node', {}).get('ros__parameters', {})
+    adapter = params.get(
+        'parkur3_motion_adapter_node', {}).get('ros__parameters', {})
+    return (
+        f"manage_flight_mode={manager.get('manage_flight_mode')} "
+        f"p2_send_guided_target={manager.get('p2_send_guided_target')} "
+        f"enable_setpoint_publish={manager.get('enable_setpoint_publish')} "
+        f"p3_motion={adapter.get('enable_motion')}/"
+        f"{adapter.get('command_allowed')}")
+
+
+def _select_profile(context, *_args, **_kwargs):
+    """Profil adini params dosyasina cevir ve boot logunda acikca ilan et."""
+    explicit = LaunchConfiguration('params_file').perform(context).strip()
+    profile = LaunchConfiguration('profile').perform(context).strip().lower()
+    if explicit:
+        return [
+            LogInfo(msg=f'GOREV PROFILI: params_file elle verildi -> {explicit}'),
+            LogInfo(msg=f'GOREV PROFILI yetkileri: {_authority_summary(explicit)}'),
+        ]
+    if profile not in PROFILES:
+        raise RuntimeError(
+            f'Bilinmeyen profile:={profile}. Gecerli degerler: '
+            + ', '.join(sorted(PROFILES)))
+    path = os.path.join(
+        get_package_share_directory('mission_control'), 'config',
+        PROFILES[profile])
+    return [
+        SetLaunchConfiguration('params_file', path),
+        LogInfo(msg=f'GOREV PROFILI: {profile} -> {path}'),
+        LogInfo(msg=f'GOREV PROFILI yetkileri: {_authority_summary(path)}'),
+    ]
 
 
 def generate_launch_description():
@@ -87,7 +141,18 @@ def generate_launch_description():
             description='ZED2i kararlilik icin dusuk-yuk parametreleri'
         ),
         DeclareLaunchArgument('use_mavros', default_value='true'),
-        DeclareLaunchArgument('params_file', default_value=default_params),
+        DeclareLaunchArgument('use_hsv', default_value='true'),
+        DeclareLaunchArgument('use_avoidance', default_value='true'),
+        DeclareLaunchArgument('use_recording', default_value='true'),
+        DeclareLaunchArgument('use_obstacle_map', default_value='true'),
+        DeclareLaunchArgument('use_servo8_color', default_value='true'),
+        DeclareLaunchArgument('use_parkur3_guidance', default_value='true'),
+        DeclareLaunchArgument(
+            'profile', default_value='workshop',
+            description='workshop (guvenli varsayilan) | race (yaris)'
+        ),
+        # Bos birakilirsa profile'dan cozulur; elle verilirse o kazanir.
+        DeclareLaunchArgument('params_file', default_value=''),
         DeclareLaunchArgument(
             'mission_delay', default_value='6.0',
             description='ZED/MAVROS otursun diye görev düğümü gecikmesi (s)'
@@ -155,11 +220,22 @@ def generate_launch_description():
                 'launch', 'mission_bringup.launch.py'
             ])
         ]),
-        launch_arguments={'params_file': params}.items(),
+        launch_arguments={
+            'params_file': params,
+            'use_hsv': LaunchConfiguration('use_hsv'),
+            'use_avoidance': LaunchConfiguration('use_avoidance'),
+            'use_recording': LaunchConfiguration('use_recording'),
+            'use_obstacle_map': LaunchConfiguration('use_obstacle_map'),
+            'use_servo8_color': LaunchConfiguration('use_servo8_color'),
+            'use_parkur3_guidance': LaunchConfiguration(
+                'use_parkur3_guidance'),
+        }.items(),
     )
     mission_delayed = TimerAction(
         period=LaunchConfiguration('mission_delay'),
         actions=[LogInfo(msg='Gorev dugumleri baslatiliyor...'), mission],
     )
 
-    return LaunchDescription(args + [zed_profile_check, zed, mavros, mission_delayed])
+    return LaunchDescription(
+        args + [OpaqueFunction(function=_select_profile),
+                zed_profile_check, zed, mavros, mission_delayed])

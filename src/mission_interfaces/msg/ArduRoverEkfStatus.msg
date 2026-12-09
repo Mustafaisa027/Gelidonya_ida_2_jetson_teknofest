@@ -1,0 +1,17 @@
+std_msgs/Header header
+
+bool estimator_health_available
+bool estimator_healthy
+bool estimator_health_fresh
+bool estimator_degraded
+float32 estimator_health_age
+
+uint16 estimator_flags
+float32 velocity_variance
+float32 pos_horiz_variance
+float32 pos_vert_variance
+float32 compass_variance
+float32 terrain_alt_variance
+float32 airspeed_variance
+
+string estimator_blocking_reason

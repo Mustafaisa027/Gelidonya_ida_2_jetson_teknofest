@@ -1,7 +1,7 @@
 import math
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import cv2
 import numpy as np
@@ -17,7 +17,7 @@ from rclpy.qos import (
 from sensor_msgs.msg import Image
 from std_msgs.msg import Header, String
 from cv_bridge import CvBridge
-from mission_interfaces.msg import Servo8ColorStatus, TargetColor
+from mission_interfaces.msg import MissionState, Servo8ColorStatus, TargetColor
 
 SUPPORTED_TARGET_COLORS = (
     TargetColor.BLACK, TargetColor.GREEN, TargetColor.RED)
@@ -104,6 +104,13 @@ class HSVConfig:
     black_max_color_ratio: float = 0.85
     morph_open_px: int = 3
     morph_close_px: int = 5
+    black_morph_open_px: int = 3
+    black_morph_close_px: int = 3
+    black_adaptive_v_max: int = 115
+    black_adaptive_v_offset: int = 35
+    black_weak_v_delta: int = 35
+    black_weak_v_max: int = 150
+    black_hysteresis_iterations: int = 3
     min_solidity: float = 0.45
     min_bbox_area_px: int = 64
 
@@ -139,6 +146,30 @@ class HSVDetectorConfig:
     tail_min_rows: int = 35
     bottom_touch_penalty: float = 0.10
     max_bbox_height_ratio: float = 0.95
+    black_min_contour_area_px: float = 600.0
+    black_max_bbox_area_ratio: float = 0.60
+    black_min_dimension_px: int = 20
+    black_min_score: float = 0.58
+    black_min_local_contrast: float = 12.0
+    black_ring_scale: float = 0.20
+    black_area_reference_ratio: float = 0.02
+    black_small_candidate_ratio: float = 0.005
+    black_small_candidate_min_score: float = 0.82
+    black_group_max_gap_px: int = 24
+    black_group_min_overlap_ratio: float = 0.15
+    black_group_min_dark_density: float = 0.08
+    black_group_seed_radius_scale: float = 1.50
+    black_group_max_span_growth: float = 8.0
+    black_group_max_seed_v_delta: float = 35.0
+    black_border_margin_px: int = 2
+    black_dual_edge_min_bbox_ratio: float = 0.08
+    black_edge_area_score_cap: float = 0.65
+    black_min_ring_coverage_ratio: float = 0.60
+    black_identity_max_width_ratio: float = 1.60
+    black_identity_max_height_ratio: float = 1.60
+    black_identity_max_area_ratio: float = 1.80
+    black_identity_max_aspect_ratio: float = 1.50
+    black_edge_handoff_max_scale_ratio: float = 1.25
 
 
 @dataclass(frozen=True)
@@ -153,6 +184,32 @@ class HSVContourCandidate:
     bottom_touch: bool = False
     height_ratio: float = 0.0
     height_exceeded: bool = False
+    border_touch: bool = False
+    bbox_area_ratio: float = 0.0
+    mean_v: float = 0.0
+    median_v: float = 0.0
+    surrounding_v: float = 0.0
+    local_contrast: float = 0.0
+    continuity_score: float = 0.5
+    darkness_score: float = 0.0
+    contrast_score: float = 0.0
+    area_score: float = 0.0
+    fill_score: float = 0.0
+    solidity_score: float = 0.0
+    border_penalty: float = 0.0
+    touch_image_left: bool = False
+    touch_image_right: bool = False
+    touch_image_top: bool = False
+    touch_image_bottom: bool = False
+    touch_roi_top: bool = False
+    touch_roi_bottom: bool = False
+    edge_touch_count: int = 0
+    dual_edge_touch: bool = False
+    edge_truncated: bool = False
+    ring_expected_pixels: int = 0
+    ring_valid_pixels: int = 0
+    ring_coverage_ratio: float = 1.0
+    grouped_density: float = 0.0
     score: float = 0.0
 
 
@@ -168,6 +225,7 @@ class HSVDetectorResult:
 @dataclass
 class HSVFilterDiagnostics:
     raw_mask_components: int = 0
+    grouped_components: int = 0
     rejected_small_area: int = 0
     rejected_large_area: int = 0
     rejected_aspect: int = 0
@@ -176,22 +234,37 @@ class HSVFilterDiagnostics:
     rejected_height_ratio: int = 0
     rejected_after_tail_trim: int = 0
     rejected_bottom_touch: int = 0
+    rejected_border_touch: int = 0
+    rejected_low_contrast: int = 0
+    rejected_low_score: int = 0
     accepted_candidates: int = 0
     largest_rejected: object = None
+    best_black: object = None
+    max_group_member_count: int = 0
+    max_group_bbox_ratio: float = 0.0
 
     def add(self, other):
         for name in (
-                'raw_mask_components', 'rejected_small_area',
+                'raw_mask_components', 'grouped_components',
+                'rejected_small_area',
                 'rejected_large_area', 'rejected_aspect',
                 'rejected_solidity', 'rejected_color_ratio',
                 'rejected_height_ratio', 'rejected_after_tail_trim',
-                'rejected_bottom_touch', 'accepted_candidates'):
+                'rejected_bottom_touch', 'rejected_border_touch',
+                'rejected_low_contrast', 'rejected_low_score',
+                'accepted_candidates'):
             setattr(self, name, getattr(self, name) + getattr(other, name))
         rejected = other.largest_rejected
         if (rejected is not None and
                 (self.largest_rejected is None or
                  rejected['area'] > self.largest_rejected['area'])):
             self.largest_rejected = dict(rejected)
+        if other.best_black is not None:
+            self.best_black = dict(other.best_black)
+        self.max_group_member_count = max(
+            self.max_group_member_count, other.max_group_member_count)
+        self.max_group_bbox_ratio = max(
+            self.max_group_bbox_ratio, other.max_group_bbox_ratio)
 
 
 def clamp_bbox(bbox, image_shape, min_area_px):
@@ -232,6 +305,8 @@ class HSVColorValidator:
 
     def __init__(self, config):
         self.config = config
+        self.last_black_v_threshold = float(config.black_v_max)
+        self.last_black_weak_v_threshold = float(config.black_v_max)
 
     @staticmethod
     def _color_name(class_name):
@@ -275,18 +350,65 @@ class HSVColorValidator:
             return None
         try:
             hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-            mask = self._mask(hsv, self._color_name(class_name))
+            color = self._color_name(class_name)
+            if color == 'black':
+                _strong, _weak, mask = self.black_masks_from_hsv(hsv)
+            else:
+                mask = self._mask(hsv, color)
         except cv2.error:
             return None
         if mask is None:
             return None
-        open_kernel = self._kernel(self.config.morph_open_px)
-        close_kernel = self._kernel(self.config.morph_close_px)
+        if self._color_name(class_name) == 'black':
+            return mask
+        open_size = self.config.morph_open_px
+        close_size = self.config.morph_close_px
+        open_kernel = self._kernel(open_size)
+        close_kernel = self._kernel(close_size)
         if open_kernel is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
         if close_kernel is not None:
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         return mask
+
+    def black_masks(self, frame):
+        """Strong, weak ve bounded hysteresis BLACK maskelerini dondur."""
+        if frame is None or frame.ndim != 3:
+            return None, None, None
+        try:
+            hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        except cv2.error:
+            return None, None, None
+        return self.black_masks_from_hsv(hsv)
+
+    def black_masks_from_hsv(self, hsv):
+        value_channel = hsv[:, :, 2]
+        frame_median = float(np.median(value_channel))
+        adaptive = frame_median - self.config.black_adaptive_v_offset
+        strong_threshold = min(
+            float(self.config.black_adaptive_v_max),
+            max(float(self.config.black_v_max), adaptive))
+        weak_threshold = min(
+            float(self.config.black_weak_v_max),
+            strong_threshold + float(self.config.black_weak_v_delta))
+        self.last_black_v_threshold = strong_threshold
+        self.last_black_weak_v_threshold = weak_threshold
+        strong = cv2.inRange(
+            value_channel, 0, int(round(strong_threshold)))
+        weak = cv2.inRange(value_channel, 0, int(round(weak_threshold)))
+
+        open_kernel = self._kernel(self.config.black_morph_open_px)
+        close_kernel = self._kernel(self.config.black_morph_close_px)
+        if open_kernel is not None:
+            strong = cv2.morphologyEx(strong, cv2.MORPH_OPEN, open_kernel)
+        if close_kernel is not None:
+            strong = cv2.morphologyEx(strong, cv2.MORPH_CLOSE, close_kernel)
+        grown = strong.copy()
+        kernel = self._kernel(3)
+        for _index in range(max(0, self.config.black_hysteresis_iterations)):
+            grown = cv2.bitwise_and(cv2.dilate(grown, kernel), weak)
+            grown = cv2.bitwise_or(grown, strong)
+        return strong, weak, grown
 
     def validate(self, frame, class_name, bbox):
         cfg = self.config
@@ -340,6 +462,11 @@ class HSVDetector:
         self.validator = validator
         self.config = config
         self.last_diagnostics = HSVFilterDiagnostics()
+        self.last_black_mask = None
+        self.last_black_strong_mask = None
+        self.last_black_weak_mask = None
+        self.last_black_grouped_mask = None
+        self.last_black_candidates = []
         self.reset()
 
     def reset(self):
@@ -438,6 +565,454 @@ class HSVDetector:
                 rejected['area'] > diagnostics.largest_rejected['area']):
             diagnostics.largest_rejected = rejected
 
+    @staticmethod
+    def _bounded_score(value):
+        return min(1.0, max(0.0, float(value)))
+
+    @staticmethod
+    def _edge_topology(
+            bbox, image_width, image_height, roi_top, roi_bottom, margin):
+        """Image ve isleme ROI edge'lerini kaybetmeden siniflandir."""
+        x1, y1, x2, y2 = bbox
+        margin = max(0, int(margin))
+        topology = {
+            'touch_image_left': x1 <= margin,
+            'touch_image_right': x2 >= image_width - margin,
+            'touch_image_top': y1 <= margin,
+            'touch_image_bottom': y2 >= image_height - margin,
+            'touch_roi_top': y1 <= roi_top + margin,
+            'touch_roi_bottom': y2 >= roi_bottom - margin,
+        }
+        topology['edge_touch_count'] = sum(topology.values())
+        topology['dual_edge_touch'] = topology['edge_touch_count'] >= 2
+        topology['edge_truncated'] = topology['edge_touch_count'] > 0
+        return topology
+
+    @staticmethod
+    def _ratio(first, second):
+        first, second = max(1e-6, float(first)), max(1e-6, float(second))
+        return max(first, second) / min(first, second)
+
+    def _identity_matches(self, first, second, image_shape, color_name):
+        """Mask turunden bagimsiz bbox identity, BLACK icin edge-aware strict."""
+        if (self._center_delta(first, second, image_shape) >
+                self.config.max_center_jump_ratio or
+                self._scale_ratio(first, second) >
+                self.config.max_bbox_scale_ratio):
+            return False
+        if color_name != 'black':
+            return True
+        first_width = first.bbox[2] - first.bbox[0]
+        first_height = first.bbox[3] - first.bbox[1]
+        second_width = second.bbox[2] - second.bbox[0]
+        second_height = second.bbox[3] - second.bbox[1]
+        if (self._ratio(first_width, second_width) >
+                self.config.black_identity_max_width_ratio or
+                self._ratio(first_height, second_height) >
+                self.config.black_identity_max_height_ratio or
+                self._ratio(first.bbox_area, second.bbox_area) >
+                self.config.black_identity_max_area_ratio or
+                self._ratio(first.aspect_ratio, second.aspect_ratio) >
+                self.config.black_identity_max_aspect_ratio):
+            return False
+        if second.dual_edge_touch and not first.dual_edge_touch:
+            same_side = (
+                (second.touch_image_left and first.touch_image_left) or
+                (second.touch_image_right and first.touch_image_right))
+            if (not same_side or not first.edge_truncated or
+                    self._ratio(first.bbox_area, second.bbox_area) >
+                    self.config.black_edge_handoff_max_scale_ratio):
+                return False
+        return True
+
+    @staticmethod
+    def _contour_center(box):
+        x, y, width, height = box
+        return x + width / 2.0, y + height / 2.0
+
+    def _pair_group_compatible(self, first_box, second_box):
+        ax, ay, aw, ah = first_box
+        bx, by, bw, bh = second_box
+        horizontal_gap = max(0, bx - (ax + aw), ax - (bx + bw))
+        vertical_gap = max(0, by - (ay + ah), ay - (by + bh))
+        x_overlap = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+        y_overlap = max(0, min(ay + ah, by + bh) - max(ay, by))
+        x_ratio = x_overlap / float(max(1, min(aw, bw)))
+        y_ratio = y_overlap / float(max(1, min(ah, bh)))
+        maximum_gap = max(0, int(self.config.black_group_max_gap_px))
+        minimum_overlap = self.config.black_group_min_overlap_ratio
+        return (
+            horizontal_gap <= maximum_gap and
+            y_ratio >= minimum_overlap) or (
+            vertical_gap <= maximum_gap and
+            x_ratio >= minimum_overlap)
+
+    @staticmethod
+    def _group_envelope(contours):
+        points = np.vstack(contours)
+        x, y, width, height = cv2.boundingRect(points)
+        dark_area = sum(float(cv2.contourArea(item)) for item in contours)
+        bbox_area = float(max(1, width * height))
+        hull_area = float(cv2.contourArea(cv2.convexHull(points)))
+        centers = []
+        for contour in contours:
+            cx, cy, cw, ch = cv2.boundingRect(contour)
+            centers.append((cx + cw / 2.0, cy + ch / 2.0))
+        center_x = sum(item[0] for item in centers) / len(centers)
+        center_y = sum(item[1] for item in centers) / len(centers)
+        dispersion = math.sqrt(sum(
+            (item[0] - center_x) ** 2 + (item[1] - center_y) ** 2
+            for item in centers) / len(centers))
+        max_pairwise_distance = max((
+            math.hypot(first[0] - second[0], first[1] - second[1])
+            for index, first in enumerate(centers)
+            for second in centers[index + 1:]), default=0.0)
+        return {
+            'bbox': (x, y, x + width, y + height),
+            'width': width,
+            'height': height,
+            'bbox_area': bbox_area,
+            'dark_area': dark_area,
+            'dark_density': dark_area / bbox_area,
+            'solidity': dark_area / hull_area if hull_area > 0.0 else 0.0,
+            'member_dispersion': dispersion,
+            'max_pairwise_center_distance': max_pairwise_distance,
+        }
+
+    def _group_black_contours(self, contours, value_channel):
+        """Seed-centered, whole-cluster checked BLACK logical grouping."""
+        if not contours:
+            return []
+        height, width = value_channel.shape
+        order = sorted(
+            range(len(contours)),
+            key=lambda index: cv2.contourArea(contours[index]),
+            reverse=True)
+        boxes = [cv2.boundingRect(contour) for contour in contours]
+        medians = []
+        for contour in contours:
+            contour_mask = np.zeros_like(value_channel)
+            cv2.drawContours(contour_mask, [contour], -1, 255, -1)
+            values = value_channel[contour_mask > 0]
+            medians.append(float(np.median(values)) if values.size else 255.0)
+
+        unassigned = set(order)
+        groups = []
+        for seed_index in order:
+            if seed_index not in unassigned:
+                continue
+            unassigned.remove(seed_index)
+            members = [seed_index]
+            seed_box = boxes[seed_index]
+            seed_center = self._contour_center(seed_box)
+            seed_diagonal = max(
+                1.0, math.hypot(seed_box[2], seed_box[3]))
+            seed_median = medians[seed_index]
+
+            changed = True
+            while changed:
+                changed = False
+                candidates = sorted(
+                    unassigned,
+                    key=lambda index: math.hypot(
+                        self._contour_center(boxes[index])[0] - seed_center[0],
+                        self._contour_center(boxes[index])[1] - seed_center[1]))
+                for candidate_index in candidates:
+                    candidate_center = self._contour_center(
+                        boxes[candidate_index])
+                    seed_distance = math.hypot(
+                        candidate_center[0] - seed_center[0],
+                        candidate_center[1] - seed_center[1])
+                    if seed_distance > (
+                            self.config.black_group_seed_radius_scale *
+                            seed_diagonal):
+                        continue
+                    if abs(medians[candidate_index] - seed_median) > (
+                            self.config.black_group_max_seed_v_delta):
+                        continue
+                    if not any(self._pair_group_compatible(
+                            boxes[member], boxes[candidate_index])
+                               for member in members):
+                        continue
+
+                    proposed_indices = members + [candidate_index]
+                    proposed = self._group_envelope(
+                        [contours[index] for index in proposed_indices])
+                    # A grooved target may have long, thin strong-mask ribs.
+                    # Use the seed scale as the lower span baseline so its
+                    # short axis alone does not reject the logical object.
+                    span_width_baseline = max(
+                        1.0, seed_box[2], 0.25 * seed_diagonal)
+                    span_height_baseline = max(
+                        1.0, seed_box[3], 0.25 * seed_diagonal)
+                    span_growth = max(
+                        proposed['width'] / span_width_baseline,
+                        proposed['height'] / span_height_baseline)
+                    bbox_ratio = proposed['bbox_area'] / float(
+                        max(1, width * height))
+                    x1, y1, x2, y2 = proposed['bbox']
+                    spans_width = x1 <= 0 and x2 >= width
+                    spans_height = y1 <= 0 and y2 >= height
+                    if (proposed['dark_density'] <
+                            self.config.black_group_min_dark_density or
+                            bbox_ratio > self.config.black_max_bbox_area_ratio or
+                            span_growth >
+                            self.config.black_group_max_span_growth or
+                            spans_width or spans_height):
+                        continue
+                    members.append(candidate_index)
+                    unassigned.remove(candidate_index)
+                    changed = True
+            groups.append([contours[index] for index in members])
+        return groups
+
+    def _black_candidates(self, frame, top, bottom):
+        """V-kanali ve yerel parlaklik kontrastiyla BLACK adaylari uret."""
+        diagnostics = self.last_diagnostics
+        height, width = frame.shape[:2]
+        roi = frame[top:bottom, :]
+        strong, weak, mask = self.validator.black_masks(roi)
+        self.last_black_mask = None
+        if mask is None:
+            return []
+        self.last_black_mask = np.zeros((height, width), dtype=np.uint8)
+        self.last_black_mask[top:bottom, :] = mask
+        self.last_black_strong_mask = np.zeros(
+            (height, width), dtype=np.uint8)
+        self.last_black_weak_mask = np.zeros((height, width), dtype=np.uint8)
+        self.last_black_strong_mask[top:bottom, :] = strong
+        self.last_black_weak_mask[top:bottom, :] = weak
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        value_channel = hsv[:, :, 2]
+        contours, _hierarchy = cv2.findContours(
+            mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        strong_contours, _hierarchy = cv2.findContours(
+            strong, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        diagnostics.raw_mask_components = len(strong_contours)
+        groups = self._group_black_contours(contours, value_channel)
+        diagnostics.grouped_components = len(groups)
+        grouped_mask = np.zeros_like(mask)
+        for group_index, group in enumerate(groups):
+            points = np.vstack(group)
+            hull = cv2.convexHull(points)
+            shade = 32 + (group_index * 47) % 224
+            cv2.drawContours(grouped_mask, [hull], -1, shade, -1)
+            envelope = self._group_envelope(group)
+            diagnostics.max_group_member_count = max(
+                diagnostics.max_group_member_count, len(group))
+            diagnostics.max_group_bbox_ratio = max(
+                diagnostics.max_group_bbox_ratio,
+                envelope['bbox_area'] / float(max(1, mask.size)))
+        self.last_black_grouped_mask = np.zeros(
+            (height, width), dtype=np.uint8)
+        self.last_black_grouped_mask[top:bottom, :] = grouped_mask
+        image_area = float(max(1, width * height))
+        found = []
+        best = None
+        for group in groups:
+            points = np.vstack(group)
+            contour = cv2.convexHull(points)
+            dark_area = sum(float(cv2.contourArea(item)) for item in group)
+            contour_area = dark_area
+            x, y, bbox_width, bbox_height = cv2.boundingRect(contour)
+            bbox_area = float(max(1, bbox_width * bbox_height))
+            bbox_ratio = bbox_area / image_area
+            hull_area = float(cv2.contourArea(contour))
+            solidity = dark_area / hull_area if hull_area > 0.0 else 0.0
+            fill_ratio = dark_area / bbox_area
+            global_y = y + top
+            margin = max(0, int(self.config.black_border_margin_px))
+            bbox = (x, global_y, x + bbox_width,
+                    global_y + bbox_height)
+            topology = self._edge_topology(
+                bbox, width, height, top, bottom, margin)
+            border_touch = any((
+                topology['touch_image_left'],
+                topology['touch_image_right'],
+                topology['touch_image_top'],
+                topology['touch_image_bottom']))
+
+            filled = np.zeros_like(mask)
+            cv2.drawContours(filled, [contour], -1, 255, -1)
+            candidate_values = value_channel[filled > 0]
+            ring_pad = max(
+                6, int(round(self.config.black_ring_scale *
+                             max(bbox_width, bbox_height))))
+            rx1, ry1 = max(0, x - ring_pad), max(0, y - ring_pad)
+            rx2 = min(width, x + bbox_width + ring_pad)
+            ry2 = min(mask.shape[0], y + bbox_height + ring_pad)
+            ring = np.zeros_like(mask)
+            ring[ry1:ry2, rx1:rx2] = 255
+            ring[filled > 0] = 0
+            ring_values = value_channel[ring > 0]
+            filled_pixels = int(cv2.countNonZero(filled))
+            ring_expected_pixels = max(
+                1, (bbox_width + 2 * ring_pad) *
+                (bbox_height + 2 * ring_pad) - filled_pixels)
+            ring_valid_pixels = int(cv2.countNonZero(ring))
+            ring_coverage = self._bounded_score(
+                ring_valid_pixels / float(ring_expected_pixels))
+            mean_v = (float(np.mean(candidate_values))
+                      if candidate_values.size else 255.0)
+            median_v = (float(np.median(candidate_values))
+                        if candidate_values.size else 255.0)
+            surrounding_v = (float(np.median(ring_values))
+                             if ring_values.size else median_v)
+            contrast = max(0.0, surrounding_v - median_v)
+
+            darkness_score = self._bounded_score((135.0 - median_v) / 100.0)
+            contrast_score = self._bounded_score(
+                contrast / max(1.0, 3.0 * self.config.black_min_local_contrast))
+            contrast_score *= self._bounded_score(
+                ring_coverage / max(
+                    0.01, self.config.black_min_ring_coverage_ratio))
+            fill_score = self._bounded_score((fill_ratio - 0.15) / 0.60)
+            solidity_score = self._bounded_score((solidity - 0.20) / 0.70)
+            area_score = self._bounded_score(
+                math.sqrt(max(0.0, bbox_ratio) / max(
+                    0.000001, self.config.black_area_reference_ratio)))
+            if topology['dual_edge_touch']:
+                area_score = min(
+                    area_score, self.config.black_edge_area_score_cap)
+            intrinsic = (
+                0.18 * darkness_score + 0.27 * contrast_score +
+                0.12 * fill_score + 0.08 * solidity_score +
+                0.35 * area_score)
+            intrinsic -= 0.40 * self._bounded_score(
+                max(0.0, bbox_ratio - 0.15) / 0.45)
+            intrinsic -= 0.40 * (1.0 - fill_score) * (
+                1.0 - solidity_score)
+            if border_touch:
+                intrinsic -= 0.06
+            intrinsic = self._bounded_score(intrinsic)
+            metrics = {
+                'member_count': len(group),
+                'area': contour_area,
+                'bbox': bbox,
+                'aspect': bbox_width / float(max(1, bbox_height)),
+                'solidity': solidity,
+                'color_ratio': fill_ratio,
+                'height_ratio': bbox_height / float(max(1, height)),
+                'bbox_area_ratio': bbox_ratio,
+                'mean_v': mean_v,
+                'median_v': median_v,
+                'surrounding_v': surrounding_v,
+                'local_contrast': contrast,
+                'border_touch': border_touch,
+                'continuity_score': 0.5,
+                'darkness_score': darkness_score,
+                'contrast_score': contrast_score,
+                'area_score': area_score,
+                'fill_score': fill_score,
+                'solidity_score': solidity_score,
+                'border_penalty': 0.06 if border_touch else 0.0,
+                **topology,
+                'ring_expected_pixels': ring_expected_pixels,
+                'ring_valid_pixels': ring_valid_pixels,
+                'ring_coverage_ratio': ring_coverage,
+                'grouped_density': fill_ratio,
+                'cluster_width_ratio': bbox_width / float(max(1, width)),
+                'cluster_height_ratio': bbox_height / float(
+                    max(1, mask.shape[0])),
+                'final_score': intrinsic,
+                'reject_reason': 'none',
+            }
+            if best is None or intrinsic > best['final_score']:
+                best = dict(metrics)
+
+            if (contour_area < self.config.black_min_contour_area_px or
+                    min(bbox_width, bbox_height) <
+                    self.config.black_min_dimension_px):
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_small_area'
+                self._record_rejection(
+                    diagnostics, 'rejected_small_area', metrics)
+                continue
+            if bbox_ratio > self.config.black_max_bbox_area_ratio:
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_large_area'
+                self._record_rejection(
+                    diagnostics, 'rejected_large_area', metrics)
+                continue
+            if (topology['dual_edge_touch'] and
+                    bbox_ratio >=
+                    self.config.black_dual_edge_min_bbox_ratio and
+                    self.confirm_count < self.config.black_confirm_frames):
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_border_touch'
+                self._record_rejection(
+                    diagnostics, 'rejected_border_touch', metrics)
+                continue
+            if (border_touch and bbox_ratio > 0.35 and
+                    (metrics['aspect'] > 1.40 or
+                     contrast < self.config.black_min_local_contrast)):
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_large_area'
+                self._record_rejection(
+                    diagnostics, 'rejected_large_area', metrics)
+                continue
+            # Shape, fill and border are score terms in V2. Low contrast is a
+            # hard reject only for very large/background-like components.
+            if (bbox_ratio > 0.25 and
+                    contrast < self.config.black_min_local_contrast):
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_low_contrast'
+                self._record_rejection(
+                    diagnostics, 'rejected_low_contrast', metrics)
+                continue
+            if intrinsic < self.config.black_min_score:
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_low_score'
+                self._record_rejection(
+                    diagnostics, 'rejected_low_score', metrics)
+                continue
+            if (bbox_ratio < self.config.black_small_candidate_ratio and
+                    intrinsic < self.config.black_small_candidate_min_score):
+                if best is not None and best['bbox'] == metrics['bbox']:
+                    best['reject_reason'] = 'rejected_low_score'
+                self._record_rejection(
+                    diagnostics, 'rejected_low_score', metrics)
+                continue
+
+            center = (x + bbox_width / 2.0,
+                      global_y + bbox_height / 2.0)
+            found.append(HSVContourCandidate(
+                bbox=metrics['bbox'], contour_area=contour_area,
+                bbox_area=bbox_area, color_ratio=fill_ratio,
+                solidity=solidity, aspect_ratio=metrics['aspect'],
+                center=center,
+                bottom_touch=y + bbox_height >= mask.shape[0] - 1,
+                height_ratio=metrics['height_ratio'],
+                height_exceeded=(metrics['height_ratio'] >
+                                 self.config.max_bbox_height_ratio),
+                border_touch=border_touch, bbox_area_ratio=bbox_ratio,
+                mean_v=mean_v, median_v=median_v,
+                surrounding_v=surrounding_v, local_contrast=contrast,
+                darkness_score=darkness_score,
+                contrast_score=contrast_score, area_score=area_score,
+                fill_score=fill_score, solidity_score=solidity_score,
+                border_penalty=(0.06 if border_touch else 0.0),
+                touch_image_left=topology['touch_image_left'],
+                touch_image_right=topology['touch_image_right'],
+                touch_image_top=topology['touch_image_top'],
+                touch_image_bottom=topology['touch_image_bottom'],
+                touch_roi_top=topology['touch_roi_top'],
+                touch_roi_bottom=topology['touch_roi_bottom'],
+                edge_touch_count=topology['edge_touch_count'],
+                dual_edge_touch=topology['dual_edge_touch'],
+                edge_truncated=topology['edge_truncated'],
+                ring_expected_pixels=ring_expected_pixels,
+                ring_valid_pixels=ring_valid_pixels,
+                ring_coverage_ratio=ring_coverage,
+                grouped_density=fill_ratio,
+                score=intrinsic))
+            diagnostics.accepted_candidates += 1
+        diagnostics.best_black = best
+        found.sort(key=lambda item: item.score, reverse=True)
+        self.last_black_candidates = found[:max(1, int(
+            self.config.max_candidates))]
+        return self.last_black_candidates
+
     def candidates(self, frame, color_name):
         diagnostics = HSVFilterDiagnostics()
         self.last_diagnostics = diagnostics
@@ -450,6 +1025,13 @@ class HSVDetector:
             height * min(1.0, max(cfg.roi_top_ratio, cfg.roi_bottom_ratio))))
         if bottom <= top or width <= 0:
             return []
+        if str(color_name).strip().lower() == 'black':
+            return self._black_candidates(frame, top, bottom)
+        self.last_black_mask = None
+        self.last_black_strong_mask = None
+        self.last_black_weak_mask = None
+        self.last_black_grouped_mask = None
+        self.last_black_candidates = []
         roi = frame[top:bottom, :]
         mask = self.validator.color_mask(roi, color_name)
         if mask is None:
@@ -458,10 +1040,14 @@ class HSVDetector:
             mask, connectivity=8)
         diagnostics.raw_mask_components = max(0, count - 1)
         image_area = float(width * height)
+        is_black = str(color_name).strip().lower() == 'black'
+        minimum_area = (
+            cfg.black_min_contour_area_px if is_black
+            else cfg.min_contour_area_px)
         found = []
         for label in range(1, count):
             sx, sy, sw, sh, pixels = stats[label]
-            if pixels < cfg.min_contour_area_px:
+            if pixels < minimum_area:
                 metrics = {
                     'area': float(pixels),
                     'bbox': (sx, sy + top, sx + sw, sy + top + sh),
@@ -479,7 +1065,7 @@ class HSVDetector:
             trimmed_component = self._trim_tail(component)
             original_pixels = cv2.countNonZero(original_component)
             trimmed_pixels = cv2.countNonZero(trimmed_component)
-            if (trimmed_pixels < cfg.min_contour_area_px or
+            if (trimmed_pixels < minimum_area or
                     trimmed_pixels < 0.40 * original_pixels):
                 component = original_component
             else:
@@ -502,7 +1088,7 @@ class HSVDetector:
             contour[:, 0, 1] += sy
             contour_area = float(cv2.contourArea(contour))
             metrics = self._component_metrics(contour, top, height, mask)
-            if contour_area < cfg.min_contour_area_px:
+            if contour_area < minimum_area:
                 reason = (
                     'rejected_after_tail_trim'
                     if component is not original_component
@@ -519,6 +1105,11 @@ class HSVDetector:
                     diagnostics, 'rejected_after_tail_trim', metrics)
                 continue
             bbox_area = float(bbox_width * bbox_height)
+            if (is_black and
+                    bbox_area / image_area > cfg.black_max_bbox_area_ratio):
+                self._record_rejection(
+                    diagnostics, 'rejected_large_area', metrics)
+                continue
             aspect = float(bbox_width) / float(bbox_height)
             if not cfg.min_aspect_ratio <= aspect <= cfg.max_aspect_ratio:
                 self._record_rejection(
@@ -530,22 +1121,43 @@ class HSVDetector:
                 float(cv2.countNonZero(mask[y:y + bbox_height,
                                             x:x + bbox_width])) /
                 bbox_area)
-            if solidity < cfg.min_solidity:
+            minimum_solidity = (
+                cfg.black_min_solidity if is_black else cfg.min_solidity)
+            if solidity < minimum_solidity:
                 self._record_rejection(
                     diagnostics, 'rejected_solidity', metrics)
                 continue
-            if color_ratio < cfg.min_color_ratio:
+            minimum_color_ratio = (
+                cfg.black_min_color_ratio if is_black
+                else cfg.min_color_ratio)
+            if color_ratio < minimum_color_ratio:
                 self._record_rejection(
                     diagnostics, 'rejected_color_ratio', metrics)
                 continue
             global_y = y + top
             bottom_touch = y + bbox_height >= mask.shape[0] - 1
+            margin = max(0, int(cfg.black_border_margin_px))
+            bbox = (
+                x, global_y, x + bbox_width, global_y + bbox_height)
+            topology = self._edge_topology(
+                bbox, width, height, top, bottom, margin)
+            border_touch = any((
+                topology['touch_image_left'],
+                topology['touch_image_right'],
+                topology['touch_image_top'],
+                topology['touch_image_bottom']))
+            # BLACK cannot establish a new track from an image-boundary dark
+            # region. A previously confirmed target may briefly touch an edge;
+            # temporal continuity is checked again in process().
+            if (is_black and border_touch and
+                    self.confirm_count < cfg.black_confirm_frames):
+                self._record_rejection(
+                    diagnostics, 'rejected_border_touch', metrics)
+                continue
             height_ratio = bbox_height / float(height)
             height_exceeded = height_ratio > cfg.max_bbox_height_ratio
             diagnostics.rejected_height_ratio += int(height_exceeded)
             diagnostics.rejected_bottom_touch += int(bottom_touch)
-            bbox = (
-                x, global_y, x + bbox_width, global_y + bbox_height)
             center = (
                 x + bbox_width / 2.0,
                 global_y + bbox_height / 2.0)
@@ -554,12 +1166,22 @@ class HSVDetector:
                 bbox_area=bbox_area, color_ratio=color_ratio,
                 solidity=solidity, aspect_ratio=aspect, center=center,
                 bottom_touch=bottom_touch, height_ratio=height_ratio,
-                height_exceeded=height_exceeded))
+                height_exceeded=height_exceeded,
+                border_touch=border_touch,
+                touch_image_left=topology['touch_image_left'],
+                touch_image_right=topology['touch_image_right'],
+                touch_image_top=topology['touch_image_top'],
+                touch_image_bottom=topology['touch_image_bottom'],
+                touch_roi_top=topology['touch_roi_top'],
+                touch_roi_bottom=topology['touch_roi_bottom'],
+                edge_touch_count=topology['edge_touch_count'],
+                dual_edge_touch=topology['dual_edge_touch'],
+                edge_truncated=topology['edge_truncated']))
             diagnostics.accepted_candidates += 1
         found.sort(key=lambda item: item.contour_area, reverse=True)
         return found[:max(1, int(cfg.max_candidates))]
 
-    def _score(self, candidate, frame_shape):
+    def _score(self, candidate, frame_shape, color_name=None):
         height, width = frame_shape[:2]
         edge_distance = min(
             candidate.center[0], width - candidate.center[0],
@@ -577,6 +1199,9 @@ class HSVDetector:
             size_score = max(
                 0.0, 1.0 - (scale - 1.0) /
                 max(0.001, self.config.max_bbox_scale_ratio - 1.0))
+        if color_name == 'black':
+            return self._bounded_score(0.90 * candidate.score +
+                                       0.10 * continuity)
         score = (
             0.35 * min(1.0, candidate.color_ratio) +
             0.25 * min(1.0, candidate.solidity) +
@@ -606,23 +1231,46 @@ class HSVDetector:
             self.reset()
             self.target_color = color_name
 
-        scored = [
-            (self._score(candidate, frame.shape), candidate)
-            for candidate in candidates]
-        _score, selected = max(scored, key=lambda item: item[0])
-        similar = self.previous is not None
-        if similar:
-            similar = (
-                self._center_delta(selected, self.previous, frame.shape) <=
-                self.config.max_center_jump_ratio and
-                self._scale_ratio(selected, self.previous) <=
-                self.config.max_bbox_scale_ratio)
-        self.confirm_count = self.confirm_count + 1 if similar else 1
-        self.previous = selected
-        self.last_candidate_time_s = float(now_s)
         required = (
             self.config.black_confirm_frames if color_name == 'black'
             else self.config.confirm_frames)
+        was_confirmed = self.confirm_count >= max(1, int(required))
+        scored = [
+            (self._score(candidate, frame.shape, color_name), candidate)
+            for candidate in candidates]
+        if was_confirmed and self.previous is not None:
+            compatible = [
+                item for item in scored
+                if self._identity_matches(
+                    self.previous, item[1], frame.shape, color_name)]
+            if not compatible:
+                candidate_count = len(candidates)
+                self.reset()
+                self.target_color = color_name
+                return HSVDetectorResult(candidate_count=candidate_count)
+            scored = compatible
+        _score, selected = max(scored, key=lambda item: item[0])
+        similar = self.previous is not None
+        if similar:
+            similar = self._identity_matches(
+                self.previous, selected, frame.shape, color_name)
+        self.confirm_count = self.confirm_count + 1 if similar else 1
+        if color_name == 'black':
+            continuity = 0.5
+            if self.previous is not None:
+                center_delta = self._center_delta(
+                    selected, self.previous, frame.shape)
+                continuity = max(
+                    0.0, 1.0 - center_delta /
+                    max(0.001, self.config.max_center_jump_ratio))
+            selected = replace(
+                selected, continuity_score=continuity, score=_score)
+            debug = self.last_diagnostics.best_black
+            if debug is not None:
+                debug['continuity_score'] = continuity
+                debug['final_score'] = _score
+        self.previous = selected
+        self.last_candidate_time_s = float(now_s)
         temporal = min(1.0, self.confirm_count / float(max(1, required)))
         quality = min(1.0, max(0.0, 0.80 * _score + 0.20 * temporal))
         detected = self.confirm_count >= max(1, int(required))
@@ -663,10 +1311,32 @@ class LatestFrameSlot:
             self._latest = None
             self._condition.notify_all()
 
+    def clear(self):
+        """Drop a pending frame without stopping the reusable worker."""
+        with self._condition:
+            self._latest = None
+
+
+def p3_image_compute_required(mission_state):
+    """Return whether production Parkur-3 perception owns RGB compute."""
+    return int(mission_state) in (
+        MissionState.STATE_PARKUR3,
+        MissionState.STATE_PARKUR3_PRECHECK,
+        MissionState.STATE_PARKUR3_GUIDED_READY,
+        MissionState.STATE_PARKUR3_TRACKING,
+        MissionState.STATE_PARKUR3_TARGET_LOST,
+        MissionState.STATE_PARKUR3_SEARCH,
+        MissionState.STATE_PARKUR3_ALIGN,
+        MissionState.STATE_PARKUR3_ATTACK,
+        MissionState.STATE_PARKUR3_REACQUIRE,
+        MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+        MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+    )
+
 
 class ZedHSVNode(Node):
     def __init__(self):
-        super().__init__('zed_yolo_node')
+        super().__init__('zed_hsv_node')
 
         self.declare_parameter(
             'image_topic',
@@ -701,9 +1371,36 @@ class ZedHSVNode(Node):
             'hsv_tail_min_rows': 35,
             'hsv_bottom_touch_penalty': 0.10,
             'hsv_max_bbox_height_ratio': 0.95,
+            'hsv_only_black_min_contour_area_px': 600,
+            'hsv_only_black_max_bbox_area_ratio': 0.60,
+            'hsv_only_black_min_dimension_px': 20,
+            'hsv_only_black_min_score': 0.58,
+            'hsv_only_black_min_local_contrast': 12.0,
+            'hsv_only_black_ring_scale': 0.20,
+            'hsv_only_black_area_reference_ratio': 0.02,
+            'hsv_only_black_small_candidate_ratio': 0.005,
+            'hsv_only_black_small_candidate_min_score': 0.82,
+            'hsv_only_black_group_max_gap_px': 24,
+            'hsv_only_black_group_min_overlap_ratio': 0.15,
+            'hsv_only_black_group_min_dark_density': 0.08,
+            'hsv_only_black_group_seed_radius_scale': 1.50,
+            'hsv_only_black_group_max_span_growth': 8.0,
+            'hsv_only_black_group_max_seed_v_delta': 35.0,
+            'hsv_only_black_border_margin_px': 2,
+            'hsv_only_black_dual_edge_min_bbox_ratio': 0.08,
+            'hsv_only_black_edge_area_score_cap': 0.65,
+            'hsv_only_black_min_ring_coverage_ratio': 0.60,
+            'hsv_only_black_identity_max_width_ratio': 1.60,
+            'hsv_only_black_identity_max_height_ratio': 1.60,
+            'hsv_only_black_identity_max_area_ratio': 1.80,
+            'hsv_only_black_identity_max_aspect_ratio': 1.50,
+            'hsv_only_black_edge_handoff_max_scale_ratio': 1.25,
         }
         for name, value in hsv_detector_defaults.items():
             self.declare_parameter(name, value)
+        # black_s/min_black_ratio/black_max_color_ratio remain declared only
+        # for HSVColorValidator.validate() compatibility. The production
+        # full-frame BLACK V3 path uses V hysteresis and its own plausibility.
         hsv_defaults = {
             'hsv_enabled': True,
             'hsv_red_h1_min': 0,
@@ -723,6 +1420,13 @@ class ZedHSVNode(Node):
             'hsv_black_max_color_ratio': 0.85,
             'hsv_morph_open_px': 3,
             'hsv_morph_close_px': 5,
+            'hsv_black_morph_open_px': 3,
+            'hsv_black_morph_close_px': 3,
+            'hsv_black_adaptive_v_max': 115,
+            'hsv_black_adaptive_v_offset': 35,
+            'hsv_black_weak_v_delta': 35,
+            'hsv_black_weak_v_max': 150,
+            'hsv_black_hysteresis_iterations': 3,
             'hsv_min_solidity': 0.45,
             'hsv_min_bbox_area_px': 64,
         }
@@ -776,6 +1480,7 @@ class ZedHSVNode(Node):
         self.servo8_message_age_ms = -1.0
         self.servo8_status_receive_time = None
         self._last_logged_target_selection = None
+        self.mission_state = MissionState.STATE_BOOT
 
         image_qos = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
@@ -795,12 +1500,11 @@ class ZedHSVNode(Node):
         # -> Parkur-3 tespiti calismaz (ros2-robotics: qos-mismatch /
         # default-qos-for-sensors). Dogrula:
         #   ros2 topic info /zed/zed_node/rgb/color/rect/image --verbose
-        self.image_sub = self.create_subscription(
-            Image,
-            self.image_topic,
-            self.image_callback,
-            image_qos
-        )
+        self.image_qos = image_qos
+        # Keep the process alive, but do not subscribe to RGB until P3.  This
+        # both avoids DDS image deserialization and lets the ZED wrapper stay
+        # lazy when no other RGB consumer exists.
+        self.image_sub = None
         self.create_subscription(
             TargetColor,
             str(self.get_parameter('servo8_color_topic').value),
@@ -813,10 +1517,13 @@ class ZedHSVNode(Node):
             self.servo8_status_callback,
             state_qos,
         )
+        self.create_subscription(
+            MissionState, '/mission/state', self.mission_state_callback,
+            state_qos)
 
         self.detection_pub = self.create_publisher(
             String,
-            '/yolo/detections',
+            '/hsv/detections',
             10
         )
 
@@ -824,21 +1531,31 @@ class ZedHSVNode(Node):
         # zaman damgasini Parkur-3 guidance'a paralel aktar.
         self.detection_stamp_pub = self.create_publisher(
             Header,
-            '/yolo/detection_stamp',
+            '/hsv/detection_stamp',
             10
         )
 
         self.annotated_pub = self.create_publisher(
             Image,
-            '/yolo/annotated_image',
+            '/hsv/annotated_image',
             10
         )
+        self.debug_black_mask_pub = self.create_publisher(
+            Image, '/hsv/debug_black_mask', 1)
+        self.debug_black_strong_mask_pub = self.create_publisher(
+            Image, '/hsv/debug_black_strong_mask', 1)
+        self.debug_black_weak_mask_pub = self.create_publisher(
+            Image, '/hsv/debug_black_weak_mask', 1)
+        self.debug_black_grouped_mask_pub = self.create_publisher(
+            Image, '/hsv/debug_black_grouped_mask', 1)
+        self.debug_black_candidates_pub = self.create_publisher(
+            Image, '/hsv/debug_black_candidates', 1)
 
         self.get_logger().info(f'Listening image topic: {self.image_topic}')
         self.get_logger().info('Permanent detector architecture: HSV')
-        self.get_logger().info('Publishing detections: /yolo/detections')
+        self.get_logger().info('Publishing detections: /hsv/detections')
         self.get_logger().info(
-            'Publishing annotated image: /yolo/annotated_image')
+            'Publishing annotated image: /hsv/annotated_image')
         self._log_target_selection(self._target_selection())
 
         # Tek worker + tek slot: isleme surerken gelen ara kareler kuyruga
@@ -874,6 +1591,15 @@ class ZedHSVNode(Node):
                 value('hsv_black_max_color_ratio')),
             morph_open_px=int(value('hsv_morph_open_px')),
             morph_close_px=int(value('hsv_morph_close_px')),
+            black_morph_open_px=int(value('hsv_black_morph_open_px')),
+            black_morph_close_px=int(value('hsv_black_morph_close_px')),
+            black_adaptive_v_max=int(value('hsv_black_adaptive_v_max')),
+            black_adaptive_v_offset=int(
+                value('hsv_black_adaptive_v_offset')),
+            black_weak_v_delta=int(value('hsv_black_weak_v_delta')),
+            black_weak_v_max=int(value('hsv_black_weak_v_max')),
+            black_hysteresis_iterations=max(
+                0, int(value('hsv_black_hysteresis_iterations'))),
             min_solidity=float(value('hsv_min_solidity')),
             min_bbox_area_px=max(
                 1, int(value('hsv_min_bbox_area_px'))))
@@ -908,15 +1634,81 @@ class ZedHSVNode(Node):
             tail_min_rows=max(1, int(value('hsv_tail_min_rows'))),
             bottom_touch_penalty=float(value('hsv_bottom_touch_penalty')),
             max_bbox_height_ratio=float(
-                value('hsv_max_bbox_height_ratio')))
+                value('hsv_max_bbox_height_ratio')),
+            black_min_contour_area_px=float(
+                value('hsv_only_black_min_contour_area_px')),
+            black_max_bbox_area_ratio=float(
+                value('hsv_only_black_max_bbox_area_ratio')),
+            black_min_dimension_px=max(
+                1, int(value('hsv_only_black_min_dimension_px'))),
+            black_min_score=float(value('hsv_only_black_min_score')),
+            black_min_local_contrast=float(
+                value('hsv_only_black_min_local_contrast')),
+            black_ring_scale=float(value('hsv_only_black_ring_scale')),
+            black_area_reference_ratio=float(
+                value('hsv_only_black_area_reference_ratio')),
+            black_small_candidate_ratio=float(
+                value('hsv_only_black_small_candidate_ratio')),
+            black_small_candidate_min_score=float(
+                value('hsv_only_black_small_candidate_min_score')),
+            black_group_max_gap_px=max(
+                0, int(value('hsv_only_black_group_max_gap_px'))),
+            black_group_min_overlap_ratio=float(
+                value('hsv_only_black_group_min_overlap_ratio')),
+            black_group_min_dark_density=float(
+                value('hsv_only_black_group_min_dark_density')),
+            black_group_seed_radius_scale=float(
+                value('hsv_only_black_group_seed_radius_scale')),
+            black_group_max_span_growth=float(
+                value('hsv_only_black_group_max_span_growth')),
+            black_group_max_seed_v_delta=float(
+                value('hsv_only_black_group_max_seed_v_delta')),
+            black_border_margin_px=max(
+                0, int(value('hsv_only_black_border_margin_px'))),
+            black_dual_edge_min_bbox_ratio=float(
+                value('hsv_only_black_dual_edge_min_bbox_ratio')),
+            black_edge_area_score_cap=float(
+                value('hsv_only_black_edge_area_score_cap')),
+            black_min_ring_coverage_ratio=float(
+                value('hsv_only_black_min_ring_coverage_ratio')),
+            black_identity_max_width_ratio=float(
+                value('hsv_only_black_identity_max_width_ratio')),
+            black_identity_max_height_ratio=float(
+                value('hsv_only_black_identity_max_height_ratio')),
+            black_identity_max_area_ratio=float(
+                value('hsv_only_black_identity_max_area_ratio')),
+            black_identity_max_aspect_ratio=float(
+                value('hsv_only_black_identity_max_aspect_ratio')),
+            black_edge_handoff_max_scale_ratio=float(
+                value('hsv_only_black_edge_handoff_max_scale_ratio')))
 
     def target_color_callback(self, msg):
         new_color = int(msg.color)
+        if (self.mission_state not in (
+                MissionState.STATE_BOOT, MissionState.STATE_READY) and
+                self.target_color_received and new_color != self.target_color):
+            self.get_logger().warn(
+                'HSV target color locked for active mission; change rejected')
+            return
         if new_color != self.target_color:
             self.hsv_detector.reset()
         self.target_color = new_color
         self.target_color_received = True
         self._log_target_selection(self._target_selection())
+
+    def mission_state_callback(self, msg):
+        self.mission_state = int(msg.state)
+        active = p3_image_compute_required(self.mission_state)
+        if active and self.image_sub is None:
+            self.image_sub = self.create_subscription(
+                Image, self.image_topic, self.image_callback, self.image_qos)
+            self.get_logger().info('Parkur-3 HSV image processing enabled')
+        elif not active and self.image_sub is not None:
+            self.destroy_subscription(self.image_sub)
+            self.image_sub = None
+            self._frame_slot.clear()
+            self.hsv_detector.reset()
+            self.get_logger().info('Parkur-3 HSV image processing disabled')
 
     def servo8_status_callback(self, msg):
         self.servo8_status_valid = bool(msg.valid)
@@ -953,6 +1745,8 @@ class ZedHSVNode(Node):
             f'selected_target_color={selection.color_name}')
 
     def image_callback(self, msg):
+        if not p3_image_compute_required(self.mission_state):
+            return
         self.receive_count += 1
         self.frame_count += 1
 
@@ -979,6 +1773,11 @@ class ZedHSVNode(Node):
 
     def _process_image(self, msg):
         """Tek worker thread'inde bir RGB karesini isle ve sonucu yayinla."""
+
+        # A frame may already have been taken by the worker while a P3-exit
+        # state callback destroys the subscription.  Recheck before CvBridge.
+        if not p3_image_compute_required(self.mission_state):
+            return
 
         try:
             frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
@@ -1021,6 +1820,27 @@ class ZedHSVNode(Node):
         self.detection_stamp_pub.publish(source_header)
         self.detection_pub.publish(detection_msg)
 
+        if (target_selection.color_name == 'black' and
+                self.hsv_detector.last_black_mask is not None):
+            mask_msg = self.bridge.cv2_to_imgmsg(
+                self.hsv_detector.last_black_mask, encoding='mono8')
+            mask_msg.header = msg.header
+            self.debug_black_mask_pub.publish(mask_msg)
+            debug_masks = (
+                (self.hsv_detector.last_black_strong_mask,
+                 self.debug_black_strong_mask_pub),
+                (self.hsv_detector.last_black_weak_mask,
+                 self.debug_black_weak_mask_pub),
+                (self.hsv_detector.last_black_grouped_mask,
+                 self.debug_black_grouped_mask_pub),
+            )
+            for debug_mask, publisher in debug_masks:
+                if debug_mask is not None:
+                    debug_msg = self.bridge.cv2_to_imgmsg(
+                        debug_mask, encoding='mono8')
+                    debug_msg.header = msg.header
+                    publisher.publish(debug_msg)
+
         if self.publish_annotated or self.show:
             annotated = frame.copy()
             lines = [
@@ -1035,6 +1855,29 @@ class ZedHSVNode(Node):
                 'ACCEPTED='
                 f'{self.hsv_detector.last_diagnostics.accepted_candidates}',
             ]
+            black_debug = self.hsv_detector.last_diagnostics.best_black
+            if target_selection.color_name == 'black':
+                best_score = (
+                    black_debug['final_score']
+                    if black_debug is not None else 0.0)
+                lines[5] = ('BLACK RAW COMPONENTS=' +
+                            str(self.hsv_detector.last_diagnostics.
+                                raw_mask_components))
+                lines[6] = ('BLACK ACCEPTED=' +
+                            str(self.hsv_detector.last_diagnostics.
+                                accepted_candidates))
+                lines.append(f'BLACK BEST SCORE={best_score:.2f}')
+                lines.append(
+                    'BLACK GROUPED=' + str(
+                        self.hsv_detector.last_diagnostics.
+                        grouped_components))
+                lines.append(
+                    'MAX GROUP MEMBERS=' + str(
+                        self.hsv_detector.last_diagnostics.
+                        max_group_member_count))
+                lines.append(
+                    'MAX GROUP BBOX RATIO=' +
+                    f'{self.hsv_detector.last_diagnostics.max_group_bbox_ratio:.3f}')
             for index, line in enumerate(lines):
                 cv2.putText(
                     annotated, line, (12, 24 + index * 22),
@@ -1064,6 +1907,8 @@ class ZedHSVNode(Node):
                     annotated, (rx1, ry1), (rx2, ry2), (0, 255, 255), 1)
                 rejected_lines = [
                     f"REJECT={rejected['reject_reason']}",
+                    f"members={rejected.get('member_count', 1)} "
+                    f"bbox_ratio={rejected.get('bbox_area_ratio', 0.0):.3f}",
                     f"area={rejected['area']:.0f} bbox={rejected['bbox']}",
                     f"aspect={rejected['aspect']:.2f} "
                     f"solidity={rejected['solidity']:.2f}",
@@ -1075,6 +1920,74 @@ class ZedHSVNode(Node):
                         annotated, line, (12, 132 + index * 18),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 255),
                         1, cv2.LINE_AA)
+
+            if target_selection.color_name == 'black' and black_debug:
+                black_lines = [
+                    f"members={black_debug.get('member_count', 1)} "
+                    f"density={black_debug.get('grouped_density', 0.0):.2f} "
+                    f"span={black_debug.get('cluster_width_ratio', 0.0):.2f}x"
+                    f"{black_debug.get('cluster_height_ratio', 0.0):.2f}",
+                    f"bbox_ratio={black_debug['bbox_area_ratio']:.3f} "
+                    f"contour={black_debug['area']:.0f}",
+                    f"solidity={black_debug['solidity']:.2f} "
+                    f"fill={black_debug['color_ratio']:.2f}",
+                    f"mean_V={black_debug['mean_v']:.1f} "
+                    f"median_V={black_debug['median_v']:.1f}",
+                    f"surrounding_V={black_debug['surrounding_v']:.1f} "
+                    f"contrast={black_debug['local_contrast']:.1f}",
+                    f"border={black_debug['border_touch']} "
+                    f"continuity={black_debug['continuity_score']:.2f}",
+                    f"final={black_debug['final_score']:.2f} "
+                    f"reject={black_debug['reject_reason']}",
+                    f"score dark={black_debug['darkness_score']:.2f} "
+                    f"contrast={black_debug['contrast_score']:.2f}",
+                    f"score area={black_debug['area_score']:.2f} "
+                    f"fill={black_debug['fill_score']:.2f}",
+                    f"score solid={black_debug['solidity_score']:.2f} "
+                    f"border=-{black_debug['border_penalty']:.2f}",
+                    f"edges L{int(black_debug['touch_image_left'])} "
+                    f"R{int(black_debug['touch_image_right'])} "
+                    f"T{int(black_debug['touch_image_top'])} "
+                    f"B{int(black_debug['touch_image_bottom'])} "
+                    f"roiT{int(black_debug['touch_roi_top'])} "
+                    f"roiB{int(black_debug['touch_roi_bottom'])}",
+                    f"edge_count={black_debug['edge_touch_count']} "
+                    f"dual={black_debug['dual_edge_touch']} "
+                    f"truncated={black_debug['edge_truncated']}",
+                    f"ring={black_debug['ring_valid_pixels']}/"
+                    f"{black_debug['ring_expected_pixels']} "
+                    f"coverage={black_debug['ring_coverage_ratio']:.2f}",
+                    f"strong_V<={self.hsv_validator.last_black_v_threshold:.0f} "
+                    f"weak_V<={self.hsv_validator.last_black_weak_v_threshold:.0f}",
+                ]
+                panel_y = max(
+                    190, annotated.shape[0] - len(black_lines) * 18 - 8)
+                for index, line in enumerate(black_lines):
+                    cv2.putText(
+                        annotated, line, (12, panel_y + index * 18),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 0),
+                        1, cv2.LINE_AA)
+
+            if target_selection.color_name == 'black':
+                debug_candidates = frame.copy()
+                for item in self.hsv_detector.last_black_candidates:
+                    bx1, by1, bx2, by2 = item.bbox
+                    cv2.rectangle(
+                        debug_candidates, (bx1, by1), (bx2, by2),
+                        (0, 255, 0), 2)
+                    cv2.putText(
+                        debug_candidates, f'{item.score:.2f}',
+                        (bx1, max(14, by1 - 4)), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45, (0, 255, 0), 1, cv2.LINE_AA)
+                if black_debug and black_debug['reject_reason'] != 'none':
+                    bx1, by1, bx2, by2 = black_debug['bbox']
+                    cv2.rectangle(
+                        debug_candidates, (bx1, by1), (bx2, by2),
+                        (0, 255, 255), 2)
+                candidates_msg = self.bridge.cv2_to_imgmsg(
+                    debug_candidates, encoding='bgr8')
+                candidates_msg.header = msg.header
+                self.debug_black_candidates_pub.publish(candidates_msg)
 
             if self.publish_annotated:
                 annotated_msg = self.bridge.cv2_to_imgmsg(
@@ -1136,6 +2049,7 @@ class ZedHSVNode(Node):
             self.get_logger().info(
                 'HSV FILTERS | '
                 f'raw_mask_components={filters.raw_mask_components} '
+                f'grouped_components={filters.grouped_components} '
                 f'rejected_small_area={filters.rejected_small_area} '
                 f'rejected_large_area={filters.rejected_large_area} '
                 f'rejected_aspect={filters.rejected_aspect} '
@@ -1145,6 +2059,7 @@ class ZedHSVNode(Node):
                 f'rejected_after_tail_trim='
                 f'{filters.rejected_after_tail_trim} '
                 f'rejected_bottom_touch={filters.rejected_bottom_touch} '
+                f'rejected_border_touch={filters.rejected_border_touch} '
                 f'accepted_candidates={filters.accepted_candidates}')
             self.processed_count = 0
             self.receive_count = 0

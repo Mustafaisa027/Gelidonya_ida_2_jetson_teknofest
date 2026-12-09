@@ -21,8 +21,7 @@ setup(
     zip_safe=True,
     maintainer='gelidonya_2',
     maintainer_email='gelidonya_2@todo.todo',
-    description='Gelidonya IDA gorev yoneticisi (3 parkur durum makinesi, '
-                'kamikaze, IHA renk alici, log)',
+    description='Gelidonya mission, HSV guidance and gated motion adapter',
     license='MIT',
     tests_require=['pytest'],
     entry_points={
@@ -35,6 +34,12 @@ setup(
             'mission_control.servo8_color_receiver_node:main',
             'parkur3_guidance_node = '
             'mission_control.parkur3_guidance_node:main',
+            'parkur3_motion_adapter_node = '
+            'mission_control.parkur3_motion_adapter_node:main',
+            'parkur3_fcu_feedback_node = '
+            'mission_control.parkur3_fcu_feedback_node:main',
+            'parkur3_readiness_node = '
+            'mission_control.parkur3_readiness_node:main',
             # Veri teslimi (sartname Dosya 1/2/3)
             'mission_logger_node = mission_control.mission_logger_node:main',
             'blackbox_node = mission_control.blackbox_node:main',

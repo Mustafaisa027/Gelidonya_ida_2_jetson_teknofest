@@ -164,10 +164,7 @@ class SectorAvoidanceNode(Node):
     # ============================================================
 
     def read_points_xyz(self, cloud_msg):
-        """
-        PointCloud2 içinden x, y, z alanlarını okur.
-        """
-
+        """PointCloud2 içinden x, y, z alanlarını okur."""
         fields = {field.name: field.offset for field in cloud_msg.fields}
 
         if 'x' not in fields or 'y' not in fields or 'z' not in fields:
@@ -201,7 +198,9 @@ class SectorAvoidanceNode(Node):
 
     def convert_point(self, x, y, z):
         """
-        ZED point cloud koordinatlarını kaçış algoritmasının kullandığı
+        ZED point cloud koordinatlarını dönüştürür.
+
+        Kaçış algoritmasının kullandığı
         ortak eksen sistemine çevirir.
 
         Ortak eksen:
@@ -209,7 +208,6 @@ class SectorAvoidanceNode(Node):
         lateral: sol pozitif, sağ negatif, metre
         height : yukarı pozitif, metre
         """
-
         if self.coordinate_mode == 'optical':
             # Optical frame:
             # x: sağ
@@ -257,12 +255,11 @@ class SectorAvoidanceNode(Node):
 
     def clearance(self, distances):
         """
-        Mesafe listesi içinden güvenilir açıklık değeri üretir.
+        Mesafe listesinden güvenilir açıklık değeri üretir.
 
         Minimum almak yerine 10. yüzdelik kullanıyoruz.
         Böylece tek bir gürültü noktası tüm kararı bozmaz.
         """
-
         if len(distances) < self.min_sector_points:
             return self.max_forward
 
@@ -505,12 +502,11 @@ class SectorAvoidanceNode(Node):
         right_clearance
     ):
         """
-        Ana karar mantığı.
+        Ana karar mantığını uygular.
 
         En önemli kural:
         Ön koridor safe_distance altındaysa asla CLEAR_GO_FORWARD denmez.
         """
-
         # --------------------------------------------------------
         # 1. Ön koridor tehlikeli ise
         # --------------------------------------------------------

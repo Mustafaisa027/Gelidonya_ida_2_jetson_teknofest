@@ -23,12 +23,12 @@ setup(
     description='ZED2i point cloud based obstacle map and sector avoidance nodes',
     license='MIT',
     tests_require=['pytest'],
-   entry_points={
-    'console_scripts': [
-        'obstacle_map_node = zed_obstacle_map.obstacle_map_node:main',
-        'sector_avoidance_node = zed_obstacle_map.sector_avoidance_node:main',
-        'pointcloud_filter_node = zed_obstacle_map.pointcloud_filter_node:main',
-        'obstacle_bridge_node = zed_obstacle_map.obstacle_bridge_node:main',
-    ],
-},
+    entry_points={
+        'console_scripts': [
+            'obstacle_map_node = zed_obstacle_map.obstacle_map_node:main',
+            'sector_avoidance_node = zed_obstacle_map.sector_avoidance_node:main',
+            'pointcloud_filter_node = zed_obstacle_map.pointcloud_filter_node:main',
+            'obstacle_bridge_node = zed_obstacle_map.obstacle_bridge_node:main',
+        ],
+    },
 )

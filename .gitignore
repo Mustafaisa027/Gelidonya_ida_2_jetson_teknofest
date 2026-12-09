@@ -27,3 +27,24 @@ yolo_jetson/runs/
 *.save
 __pycache__/
 *.py[cod]
+
+# Model binaries (rebuild from best2.pt)
+*.engine
+*.onnx
+
+# 0-byte files accidentally created by shell redirect typos
+/DONE
+/HOLD_OR_SAFE_PAUSE
+/PARKUR2_FINISH_DETECTED
+/PARKUR3_FINISHED
+/PARKUR3_GUIDED_READY
+/PARKUR3_PRECHECK
+/PARKUR3_TARGET_LOST
+/PARKUR3_TRACKING
+/Parkur3
+/black
+/green
+/red
+/unknown
+/~
+/=

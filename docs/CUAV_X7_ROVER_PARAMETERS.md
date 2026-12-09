@@ -54,8 +54,8 @@ uzaktan uygulamak kritik risk olusturur.
 |---|---:|---|
 | `PRX1_TYPE` | `2` | MAVLink `OBSTACLE_DISTANCE` proximity kaynagi. |
 | `OA_TYPE` | `1` | BendyRuler. |
-| `OA_BR_LOOKAHEAD` | `5` m | Baslangic degeri; arac hizi ve durma mesafesine gore su testinde ayarla. |
-| `OA_MARGIN_MAX` | `2` m | Engel guvenlik marji; parkur genisligine gore ayarla. |
+| `OA_BR_LOOKAHEAD` | `3` m | Jetson 0.30–3.00 m lokal horizon ile eşleşen başlangıç değeri. |
+| `OA_MARGIN_MAX` | `1.2` m | Engel güvenlik marjı; koridor kapanması su testinde doğrulanmalı. |
 | `AVOID_ENABLE` | `2` veya `3` | `2`: proximity; `3`: fence + proximity. Beacon da kullaniliyorsa `7`. |
 
 `AVOID_ENABLE` bir bitmask'tir: bit 0 fence, bit 1 proximity, bit 2 beacon.

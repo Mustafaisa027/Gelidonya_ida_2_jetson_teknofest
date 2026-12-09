@@ -1,25 +1,31 @@
-# Gelidonya İDA — boot'ta otonomi yığınını başlatan systemd servisi.
-# Kurulum: deploy/README.md
 [Unit]
-Description=Gelidonya IDA mission autostart (ROS2)
+Description=Gelidonya TEKNOFEST production ROS2 stack
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 User=gelidonya_2
-# ZED USB ve uçuş kontrolcü portu hazır olsun diye kısa bekleme
+WorkingDirectory=/home/gelidonya_2/obstacle_map_ws
 ExecStartPre=/bin/sleep 12
-ExecStart=/home/gelidonya_2/obstacle_map_ws/start_mission.sh
+# Profil secimi TEK yerden: /etc/default/gelidonya-mission icindeki
+# MISSION_PROFILE. Dosya yoksa guvenli 'workshop' profili yuklenir.
+# Yaris gunu:  echo 'MISSION_PROFILE=race' | sudo tee /etc/default/gelidonya-mission
+#              sudo systemctl restart gelidonya-mission
+# Hangi profilin yuklendigi boot logunda gorunur:
+#              journalctl -u gelidonya-mission | grep 'GOREV PROFILI'
+EnvironmentFile=-/etc/default/gelidonya-mission
+Environment=MISSION_PROFILE=workshop
+ExecStart=/bin/bash -c 'source /opt/ros/humble/setup.bash && source /home/gelidonya_2/zed_ws/install/setup.bash && source /home/gelidonya_2/obstacle_map_ws/install/setup.bash && exec ros2 launch mission_control system_bringup.launch.py profile:="${MISSION_PROFILE}"'
 Restart=on-failure
-RestartSec=5
+RestartSec=10
 Environment=HOME=/home/gelidonya_2
 Environment=PYTHONUNBUFFERED=1
 Environment=ROS_DOMAIN_ID=0
 KillSignal=SIGINT
+KillMode=mixed
 TimeoutStopSec=20
 SuccessExitStatus=130 SIGINT
-# Çıktıyı journald'a yaz (journalctl ile izlenir)
 StandardOutput=journal
 StandardError=journal
 

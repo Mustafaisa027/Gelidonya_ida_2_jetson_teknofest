@@ -14,6 +14,7 @@ from sensor_msgs.msg import PointCloud2
 from nav_msgs.msg import OccupancyGrid
 from std_msgs.msg import Header
 from mission_interfaces.msg import MissionState
+from .pointcloud_filter_node import cloud_subscription_required
 
 
 class ZedObstacleMapNode(Node):
@@ -27,11 +28,12 @@ class ZedObstacleMapNode(Node):
         self.declare_parameter('map_height_m', 8.0)
         self.declare_parameter('resolution', 0.10)
 
-        self.declare_parameter('min_range', 0.4)
-        self.declare_parameter('max_range', 6.0)
+        self.declare_parameter('min_range', 0.3)
+        self.declare_parameter('max_range', 3.0)
 
         self.declare_parameter('min_z', -0.5)
         self.declare_parameter('max_z', 1.5)
+        self.declare_parameter('dry_run_force_active', False)
 
         self.cloud_topic = self.get_parameter('cloud_topic').value
         self.map_frame = self.get_parameter('map_frame').value
@@ -44,6 +46,8 @@ class ZedObstacleMapNode(Node):
         self.max_range = float(self.get_parameter('max_range').value)
         self.min_z = float(self.get_parameter('min_z').value)
         self.max_z = float(self.get_parameter('max_z').value)
+        self.dry_run_force_active = bool(
+            self.get_parameter('dry_run_force_active').value)
 
         self.width_cells = int(self.map_width_m / self.resolution)
         self.height_cells = int(self.map_height_m / self.resolution)
@@ -71,7 +75,8 @@ class ZedObstacleMapNode(Node):
         self.get_logger().info('Publishing map: /zed_obstacle_map/grid')
 
     def mission_state_callback(self, msg):
-        active = (msg.state == MissionState.STATE_PARKUR2)
+        active = cloud_subscription_required(
+            msg.state, self.dry_run_force_active)
         if active == self.parkur2_active:
             return
         self.parkur2_active = active
@@ -88,6 +93,7 @@ class ZedObstacleMapNode(Node):
     def read_points_xyz(self, cloud_msg):
         """
         PointCloud2 içinden x, y, z noktalarını okur.
+
         Basit ve anlaşılır olması için struct ile okunuyor.
         """
         field_names = [field.name for field in cloud_msg.fields]

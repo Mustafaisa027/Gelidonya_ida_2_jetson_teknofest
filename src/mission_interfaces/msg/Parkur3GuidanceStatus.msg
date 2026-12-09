@@ -11,6 +11,11 @@ string target_color_name
 bool target_color_known
 
 bool detection_fresh
+float32 hsv_heartbeat_age_ms
+bool hsv_heartbeat_fresh
+float32 hsv_last_frame_age_ms
+float32 hsv_stale_elapsed_ms
+float32 hsv_freshness_timeout_ms
 bool target_detected
 string selected_class
 float32 selected_confidence
@@ -57,6 +62,8 @@ bool actual_armed
 bool simulate_p3_active
 string simulation_activation_reason
 string simulated_p3_state
+string production_p3_state
+string controller_state_source
 string previous_p3_state
 string p3_transition_reason
 bool would_request_guided
@@ -82,3 +89,18 @@ bool armed
 string flight_mode
 bool operator_override_required_later
 string note
+
+# Canonical TEKNOFEST HSV contact-mission status.
+float32 bbox_area_ratio
+float32 pixel_error_x
+float32 target_age_s
+int32 search_stage
+string search_phase
+float32 search_reference_heading_deg
+float32 search_target_heading_deg
+float32 search_advance_distance_m
+int32 search_advance_count
+bool terminal_attack
+bool impact_candidate
+bool impact_confirmed
+bool impact_motion_evidence

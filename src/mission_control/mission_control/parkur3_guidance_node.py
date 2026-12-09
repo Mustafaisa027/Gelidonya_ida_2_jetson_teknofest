@@ -24,6 +24,7 @@ from rclpy.qos import (
 from mavros_msgs.msg import State as MavrosState
 from mission_interfaces.msg import (
     MissionState,
+    Parkur3FcuFeedback,
     Parkur3GuidanceStatus,
     Parkur3SelectedDetection,
     Servo8ColorStatus,
@@ -34,6 +35,7 @@ from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float32, Header, String
 
 from .common import COMMAND_QOS, SENSOR_QOS, STATE_QOS
+from .parkur3_state_machine import DiagnosticP3Lifecycle, Parkur3StateMachine
 
 
 DETECTION_RE = re.compile(
@@ -51,6 +53,23 @@ COLOR_NAMES = {
     TargetColor.GREEN: 'green',
     TargetColor.BLACK: 'black',
 }
+
+
+def p3_guidance_compute_required(mission_state, simulate_p3_active=False):
+    """Return whether image/depth guidance compute is currently owned."""
+    return bool(simulate_p3_active or int(mission_state) in (
+        MissionState.STATE_PARKUR3,
+        MissionState.STATE_PARKUR3_PRECHECK,
+        MissionState.STATE_PARKUR3_GUIDED_READY,
+        MissionState.STATE_PARKUR3_TRACKING,
+        MissionState.STATE_PARKUR3_TARGET_LOST,
+        MissionState.STATE_PARKUR3_SEARCH,
+        MissionState.STATE_PARKUR3_ALIGN,
+        MissionState.STATE_PARKUR3_ATTACK,
+        MissionState.STATE_PARKUR3_REACQUIRE,
+        MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+        MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
+    ))
 
 
 @dataclass
@@ -166,6 +185,40 @@ class DetectionStampMatcher:
         return self._match(now_s)
 
 
+class FreshnessGrace:
+    """Debounce a stale signal while preserving a bounded fail-safe."""
+
+    def __init__(self, grace_s):
+        self.grace_s = max(0.0, float(grace_s))
+        self.stale_since_s = None
+        self.seen_fresh = False
+
+    def update(self, fresh, now_s):
+        now_s = float(now_s)
+        if fresh:
+            self.seen_fresh = True
+            self.stale_since_s = None
+            return True, 0.0
+        if not self.seen_fresh:
+            return False, 0.0
+        if self.stale_since_s is None:
+            self.stale_since_s = now_s
+        elapsed = max(0.0, now_s - self.stale_since_s)
+        return elapsed <= self.grace_s, elapsed
+
+
+def hsv_heartbeat_is_fresh(receipt_age_s, frame_age_s, timeout_s,
+                           detection_fresh=False):
+    """Detector-alive evidence, independent from target existence."""
+    timeout_s = max(0.0, float(timeout_s))
+    heartbeat_fresh = (
+        math.isfinite(receipt_age_s) and 0.0 <= receipt_age_s <= timeout_s and
+        math.isfinite(frame_age_s) and 0.0 <= frame_age_s <= timeout_s)
+    # A matched, source-fresh detection pair necessarily proves that the same
+    # processed-frame heartbeat arrived; avoid contradictory status in-cycle.
+    return bool(heartbeat_fresh or detection_fresh)
+
+
 @dataclass
 class ConfirmationSample:
     stamp_s: float
@@ -187,6 +240,7 @@ class ConfirmationStatus:
     last_iou: float = -1.0
     center_delta: float = -1.0
     loss_reason: str = ''
+    lock_maintenance_valid: bool = True
 
 
 def bbox_iou(first, second):
@@ -229,7 +283,7 @@ def depth_consistency(values, max_spread_m, max_spread_ratio):
 
 
 class TargetConfirmationTracker:
-    """Pure dry-run identity/depth confirmation; never publishes commands."""
+    """Pure identity/depth confirmation state; never publishes commands."""
 
     def __init__(
             self, required_count=3, window_s=2.0, max_gap_s=0.8,
@@ -252,6 +306,24 @@ class TargetConfirmationTracker:
         self.last_iou = -1.0
         self.center_delta = -1.0
         self.loss_reason = ''
+        self.locked_detection = None
+        self.discontinuity_since_s = None
+
+    def set_required_count(self, required_count, reason='count_changed'):
+        """Renk bazli esigi onceki confirmation history'sini tasimadan uygula."""
+        required_count = max(3, int(required_count))
+        if required_count == self.required_count:
+            return
+        self.required_count = required_count
+        self.samples = deque(maxlen=max(4, self.required_count))
+        self.confirmed = False
+        self.miss_count = 0
+        self.last_seen_s = None
+        self.last_iou = -1.0
+        self.center_delta = -1.0
+        self.loss_reason = reason
+        self.locked_detection = None
+        self.discontinuity_since_s = None
 
     def clear(self, reason=''):
         self.samples.clear()
@@ -261,6 +333,8 @@ class TargetConfirmationTracker:
         self.last_iou = -1.0
         self.center_delta = -1.0
         self.loss_reason = reason
+        self.locked_detection = None
+        self.discontinuity_since_s = None
 
     def _matching(self, detection):
         if not self.samples:
@@ -275,6 +349,58 @@ class TargetConfirmationTracker:
             size_ratio <= self.max_size_ratio and
             (iou >= self.min_iou or center_delta <= self.max_center_delta))
 
+    def _lock_maintenance_matching(self, detection):
+        """Maintain an acquired identity without re-running acquisition.
+
+        Approach naturally changes bbox area quickly.  Once strict initial
+        confirmation has succeeded, same-class spatial continuity is the
+        identity contract; bbox scale remains diagnostic, not an immediate
+        lock reset.
+        """
+        previous = self.locked_detection
+        if previous is None:
+            return True
+        if canonical_class(previous.class_name) != canonical_class(
+                detection.class_name):
+            return False
+        iou, center_delta, _size_ratio = bbox_match_metrics(
+            previous, detection)
+        self.last_iou = iou
+        self.center_delta = center_delta
+        return iou >= self.min_iou or center_delta <= self.max_center_delta
+
+    def _same_locked_class(self, detection):
+        return bool(
+            self.locked_detection is not None and detection is not None and
+            canonical_class(self.locked_detection.class_name) ==
+            canonical_class(detection.class_name))
+
+    def maintain_visual(self, detection, stamp_s):
+        """Update a confirmed visual lock when depth is briefly unavailable."""
+        stamp_s = float(stamp_s)
+        if not self.confirmed:
+            return self.miss(stamp_s, 'depth_invalid')
+        if detection is None or stamp_s <= 0.0:
+            return self.miss(stamp_s, 'invalid_detection')
+        if not self._same_locked_class(detection):
+            self.clear('wrong_class')
+            return self.status(stamp_s)
+        if not self._lock_maintenance_matching(detection):
+            if self.discontinuity_since_s is None:
+                self.discontinuity_since_s = stamp_s
+            self.last_seen_s = stamp_s
+            self.miss_count += 1
+            self.loss_reason = 'lock_geometry_discontinuity'
+            if stamp_s - self.discontinuity_since_s > self.reacquire_grace_s:
+                self.clear('lock_discontinuity_timeout')
+            return self.status(stamp_s)
+        self.locked_detection = detection
+        self.discontinuity_since_s = None
+        self.last_seen_s = stamp_s
+        self.miss_count = 0
+        self.loss_reason = ''
+        return self.status(stamp_s)
+
     def observe(self, detection, distance_m, stamp_s, depth_stamp_s=None):
         stamp_s = float(stamp_s)
         depth_stamp_s = float(
@@ -284,18 +410,39 @@ class TargetConfirmationTracker:
             return self.miss(stamp_s, 'invalid_detection_or_depth')
 
         if self.samples and depth_stamp_s == self.samples[-1].depth_stamp_s:
-            return self.miss(stamp_s, 'depth_frame_reused')
+            return self.maintain_visual(detection, stamp_s)
 
         if self.samples:
             gap = stamp_s - self.samples[-1].stamp_s
             age = stamp_s - self.samples[0].stamp_s
             if gap <= 0.0:
                 return self.status(stamp_s)
-            if (gap > self.max_gap_s or
-                    (not self.confirmed and age > self.window_s)):
+            if (not self.confirmed and
+                    (gap > self.max_gap_s or age > self.window_s)):
                 self.clear('confirmation_window_expired')
 
-        if not self._matching(detection):
+        if self.confirmed:
+            if not self._same_locked_class(detection):
+                self.clear('wrong_class')
+                return self.status(stamp_s)
+            if not self._lock_maintenance_matching(detection):
+                if self.discontinuity_since_s is None:
+                    self.discontinuity_since_s = stamp_s
+                self.last_seen_s = stamp_s
+                self.miss_count += 1
+                self.loss_reason = 'lock_geometry_discontinuity'
+                if (stamp_s - self.discontinuity_since_s >
+                        self.reacquire_grace_s):
+                    current = ConfirmationSample(
+                        stamp_s, depth_stamp_s, detection, distance_m)
+                    self.clear('lock_discontinuity_timeout')
+                    self.samples.append(current)
+                    self.last_seen_s = stamp_s
+                return self.status(stamp_s)
+            self.locked_detection = detection
+            self.discontinuity_since_s = None
+
+        if not self.confirmed and not self._matching(detection):
             self.samples.clear()
             self.confirmed = False
             self.loss_reason = 'candidate_geometry_changed'
@@ -319,12 +466,12 @@ class TargetConfirmationTracker:
                 self.loss_reason = ''
                 return self.status(stamp_s)
 
-            # Yeni depth son confirmed pencereyle tutarsizsa eski confirmed
-            # history'yi tasima; yeni ornek yeni aday olarak baslasin.
-            current = self.samples[-1]
-            self.clear('depth_inconsistent')
-            self.samples.append(current)
-            self.last_seen_s = stamp_s
+            # Depth confidence is a motion gate, not visual identity.  Keep
+            # the acquired visual lock while the sliding depth window settles;
+            # production forward motion receives depth_valid=False below.
+            self.samples = deque(
+                recent, maxlen=max(4, self.required_count))
+            self.loss_reason = 'depth_inconsistent'
             return self.status(stamp_s)
 
         if len(self.samples) >= self.required_count:
@@ -343,6 +490,8 @@ class TargetConfirmationTracker:
                 self.samples = deque(
                     best_group, maxlen=max(4, self.required_count))
                 self.confirmed = True
+                self.locked_detection = self.samples[-1].detection
+                self.discontinuity_since_s = None
                 self.loss_reason = ''
             else:
                 # Bir outlier tum kimligi kabul ettirmesin; dorduncu olcumu bekle.
@@ -370,20 +519,26 @@ class TargetConfirmationTracker:
             state = 'TARGET_LOST'
         elif self.miss_count > 0:
             state = 'TARGET_TEMPORARILY_LOST'
-        elif self.confirmed and consistent:
+        elif self.confirmed:
             state = 'TARGET_CONFIRMED'
         else:
             state = f'TARGET_CANDIDATE_{min(count, self.required_count - 1)}'
         return ConfirmationStatus(
-            state=state, confirmed=self.confirmed and consistent,
+            state=state, confirmed=self.confirmed,
             count=count, miss_count=self.miss_count,
             depth_consistent=consistent, depth_median_m=median,
             depth_spread_m=spread, depth_spread_ratio=ratio,
             last_iou=self.last_iou, center_delta=self.center_delta,
-            loss_reason=self.loss_reason)
+            loss_reason=self.loss_reason,
+            lock_maintenance_valid=self.discontinuity_since_s is None)
 
     def recent_samples(self):
         return list(self.samples)[-self.required_count:]
+
+
+def effective_visual_lock(status):
+    """Identity is usable only while its maintenance evidence is valid."""
+    return bool(status.confirmed and status.lock_maintenance_valid)
 
 
 def stamp_to_ns(stamp):
@@ -501,6 +656,14 @@ def canonical_class(class_name):
     return name
 
 
+def confirmation_count_for_color(
+        color_name, standard_count=3, black_count=4):
+    """Guidance confirmation esigini hedef rengine gore sec."""
+    return max(3, int(
+        black_count if canonical_class(color_name) == 'black'
+        else standard_count))
+
+
 def select_target_detection(detections, target_color_name, confidence):
     """Her mesaj icin stateless olarak en guvenli ayni-renk bbox'i sec."""
     if target_color_name not in ('red', 'green', 'black'):
@@ -514,8 +677,30 @@ def select_target_detection(detections, target_color_name, confidence):
     return max(candidates, key=lambda item: item.confidence, default=None)
 
 
+def select_conflicting_color_detection(
+        detections, target_color_name, confidence):
+    """Return fresh, confident buoy evidence contradicting Servo8 identity."""
+    candidates = [
+        detection for detection in detections
+        if canonical_class(detection.class_name) in ('red', 'green', 'black')
+        and canonical_class(detection.class_name) != target_color_name
+        and detection.confidence >= float(confidence)
+        and detection.x2 > detection.x1 and detection.y2 > detection.y1
+    ]
+    return max(candidates, key=lambda item: item.confidence, default=None)
+
+
 def yaw_error_from_camera(target_center_x, camera_cx, camera_fx):
     return math.degrees(math.atan2(target_center_x - camera_cx, camera_fx))
+
+
+def target_side_from_center(target_center_x, camera_cx, deadband_px):
+    offset = float(target_center_x) - float(camera_cx)
+    if offset < -max(0.0, float(deadband_px)):
+        return 'left'
+    if offset > max(0.0, float(deadband_px)):
+        return 'right'
+    return 'center'
 
 
 def proposed_debug_command(
@@ -846,15 +1031,16 @@ class Parkur3GuidanceNode(Node):
             'simulate_p3_active': False,
             'servo8_color_topic': '/servo8/target_color',
             'servo8_status_topic': '/servo8/status',
-            'yolo_detections_topic': '/yolo/detections',
+            'hsv_detections_topic': '/hsv/detections',
             'camera_info_topic': '/zed/zed_node/rgb/color/rect/camera_info',
             'depth_topic': '/zed/zed_node/depth/depth_registered',
             'mavros_state_topic': '/mavros/state',
             'mission_state_topic': '/mission/state',
+            'fcu_feedback_topic': '/parkur3/fcu_feedback',
             'yaw_error_topic': '/parkur3/yaw_error_deg',
             'guidance_status_topic': '/parkur3/guidance_status',
             'selected_detection_topic': '/parkur3/selected_detection',
-            'detection_stamp_topic': '/yolo/detection_stamp',
+            'detection_stamp_topic': '/hsv/detection_stamp',
             'detection_timeout_s': 3.0,
             'servo8_timeout_s': 5.0,
             'camera_info_timeout_s': 2.0,
@@ -873,6 +1059,7 @@ class Parkur3GuidanceNode(Node):
             'center_deadband_px': 40.0,
             'target_confidence': 0.20,
             'target_confirm_count': 3,
+            'target_black_confirm_count': 4,
             'target_confirm_window_s': 2.0,
             'target_confirm_max_gap_s': 0.80,
             'target_reacquire_grace_s': 1.0,
@@ -891,6 +1078,8 @@ class Parkur3GuidanceNode(Node):
             'search_settle_s': 1.3,
             'contact_confirm_duration_s': 0.8,
             'max_detection_source_age_s': 0.75,
+            'hsv_heartbeat_timeout_s': 1.50,
+            'hsv_stale_abort_grace_s': 1.50,
             'max_depth_source_age_s': 0.75,
             'max_detection_depth_delta_s': 0.15,
             'depth_roi_mode': 'upper_eroded',
@@ -899,6 +1088,54 @@ class Parkur3GuidanceNode(Node):
             'depth_roi_vertical_start': 0.25,
             'depth_roi_vertical_end': 0.60,
             'status_rate_hz': 10.0,
+            'target_lost_grace_s': 0.35,
+            'align_enter_deg': 5.0,
+            'align_exit_deg': 8.0,
+            'align_hold_s': 0.30,
+            'search_yaw_rate_deg_s': 12.0,
+            'search_stage1_deg': 5.0,
+            'search_stage2_deg': 10.0,
+            'search_stage3_deg': 10.0,
+            'search_timeout_s': 25.0,
+            'reacquire_window_deg': 10.0,
+            'reacquire_timeout_s': 4.0,
+            'attack_speed_mps': 0.20,
+            'attack_speed_medium_mps': 0.15,
+            'attack_speed_large_error_mps': 0.08,
+            'attack_yaw_soft_deg': 5.0,
+            'attack_yaw_hard_deg': 15.0,
+            'terminal_speed_mps': 0.11,
+            'terminal_depth_m': 1.20,
+            'terminal_bbox_ratio': 0.25,
+            'terminal_commit_min_s': 1.50,
+            'terminal_commit_max_s': 4.00,
+            'impact_depth_m': 0.45,
+            'impact_bbox_ratio': 0.55,
+            'impact_confirm_s': 0.50,
+            'allow_visual_only_impact': False,
+            'search_initial_half_angle_deg': 5.0,
+            'search_second_half_angle_deg': 10.0,
+            'search_max_half_angle_deg': 10.0,
+            # Deprecated compatibility parameters: yaw-only search never
+            # consumes them and always reports zero advance telemetry.
+            'search_advance_distance_m': 0.0,
+            'search_advance_speed_mps': 0.0,
+            'search_advance_timeout_s': 20.0,
+            'search_gps_completion_confirm_samples': 3,
+            'search_widen_after_advances': 3,
+            'search_max_advances': 5,
+            'search_heading_tolerance_deg': 1.5,
+            'search_heading_kp': 0.8,
+            'search_yaw_rate_rps': 0.10,
+            'attack_yaw_kp': 0.60,
+            'attack_error_fast_norm': 0.08,
+            'attack_error_medium_norm': 0.20,
+            'attack_error_slow_norm': 0.35,
+            'attack_speed_fast_mps': 0.20,
+            'attack_speed_slow_mps': 0.08,
+            'depth_slow_distance_m': 2.0,
+            'depth_near_speed_mps': 0.11,
+            'depth_invalid_grace_s': 0.35,
         }
         for name, value in defaults.items():
             self.declare_parameter(name, value)
@@ -943,6 +1180,10 @@ class Parkur3GuidanceNode(Node):
             self._param('contact_confirm_duration_s'))
         self.max_detection_source_age = max(
             0.01, float(self._param('max_detection_source_age_s')))
+        self.hsv_heartbeat_timeout = max(
+            0.01, float(self._param('hsv_heartbeat_timeout_s')))
+        self.hsv_stale_grace = FreshnessGrace(
+            self._param('hsv_stale_abort_grace_s'))
         self.max_depth_source_age = max(
             0.01, float(self._param('max_depth_source_age_s')))
         self.max_detection_depth_delta = max(
@@ -962,6 +1203,8 @@ class Parkur3GuidanceNode(Node):
         self.servo8_status_time = None
         self.detections = []
         self.detection_time = None
+        self.hsv_heartbeat_time = None
+        self.hsv_heartbeat_source_stamp_ns = 0
         self.detection_source_stamp_ns = 0
         self.detection_source_frame_id = ''
         self.last_consumed_detection_stamp_ns = 0
@@ -987,6 +1230,7 @@ class Parkur3GuidanceNode(Node):
         self.mavros_connected = False
         self.armed = False
         self.flight_mode = ''
+        self.fcu_feedback = None
         self.mission_state = MissionState.STATE_BOOT
         self.operator_override = False
         self.emergency = False
@@ -1006,13 +1250,80 @@ class Parkur3GuidanceNode(Node):
                 self._param('depth_consistency_max_spread_m')),
             max_depth_spread_ratio=float(
                 self._param('depth_consistency_max_spread_ratio')))
-        self.simulated_p3 = SimulatedP3StateMachine(
-            search_step_deg=self.search_step_deg,
-            search_limit_deg=self.search_limit_deg,
-            search_settle_s=self.search_settle_s,
-            contact_confirm_duration_s=self.contact_confirm_duration,
-            max_yaw_rate=self.proposed_max_yaw,
-            yaw_gain=self.proposed_yaw_gain)
+        p3_config = dict(
+            target_lost_grace_s=float(self._param('target_lost_grace_s')),
+            align_enter_deg=float(self._param('align_enter_deg')),
+            align_exit_deg=float(self._param('align_exit_deg')),
+            align_hold_s=float(self._param('align_hold_s')),
+            search_yaw_rate_deg_s=float(self._param('search_yaw_rate_deg_s')),
+            search_stages_deg=(float(self._param('search_stage1_deg')),
+                               float(self._param('search_stage2_deg')),
+                               float(self._param('search_stage3_deg'))),
+            search_timeout_s=float(self._param('search_timeout_s')),
+            reacquire_window_deg=float(self._param('reacquire_window_deg')),
+            reacquire_timeout_s=float(self._param('reacquire_timeout_s')),
+            attack_speed_mps=float(self._param('attack_speed_mps')),
+            attack_speed_medium_mps=float(self._param('attack_speed_medium_mps')),
+            attack_speed_large_error_mps=float(
+                self._param('attack_speed_large_error_mps')),
+            attack_yaw_soft_deg=float(self._param('attack_yaw_soft_deg')),
+            attack_yaw_hard_deg=float(self._param('attack_yaw_hard_deg')),
+            terminal_speed_mps=float(self._param('terminal_speed_mps')),
+            terminal_depth_m=float(self._param('terminal_depth_m')),
+            terminal_bbox_ratio=float(self._param('terminal_bbox_ratio')),
+            terminal_commit_min_s=float(
+                self._param('terminal_commit_min_s')),
+            terminal_commit_max_s=float(self._param('terminal_commit_max_s')),
+            impact_depth_m=float(self._param('impact_depth_m')),
+            impact_bbox_ratio=float(self._param('impact_bbox_ratio')),
+            impact_confirm_s=float(self._param('impact_confirm_s')),
+            allow_visual_only_impact=bool(
+                self._param('allow_visual_only_impact')),
+            yaw_gain=float(self._param('proposed_yaw_gain')),
+            max_yaw_rate_deg_s=math.degrees(self.proposed_max_yaw))
+        p3_config.update(
+            search_initial_half_angle_deg=float(self._param(
+                'search_initial_half_angle_deg')),
+            search_second_half_angle_deg=float(self._param(
+                'search_second_half_angle_deg')),
+            search_max_half_angle_deg=float(self._param(
+                'search_max_half_angle_deg')),
+            search_advance_distance_m=float(self._param(
+                'search_advance_distance_m')),
+            search_advance_speed_mps=float(self._param(
+                'search_advance_speed_mps')),
+            search_advance_timeout_s=float(self._param(
+                'search_advance_timeout_s')),
+            search_widen_after_advances=int(self._param(
+                'search_widen_after_advances')),
+            search_max_advances=int(self._param('search_max_advances')),
+            search_heading_tolerance_deg=float(self._param(
+                'search_heading_tolerance_deg')),
+            search_heading_kp=float(self._param('search_heading_kp')),
+            search_yaw_rate_rps=float(self._param('search_yaw_rate_rps')),
+            search_settle_s=float(self._param('search_settle_s')),
+            attack_yaw_kp=float(self._param('attack_yaw_kp')),
+            max_yaw_rate_rps=float(self.proposed_max_yaw),
+            attack_error_fast_norm=float(self._param(
+                'attack_error_fast_norm')),
+            attack_error_medium_norm=float(self._param(
+                'attack_error_medium_norm')),
+            attack_error_slow_norm=float(self._param(
+                'attack_error_slow_norm')),
+            attack_speed_fast_mps=float(self._param(
+                'attack_speed_fast_mps')),
+            attack_speed_slow_mps=float(self._param(
+                'attack_speed_slow_mps')),
+            depth_slow_distance_m=float(self._param(
+                'depth_slow_distance_m')),
+            depth_near_speed_mps=float(self._param(
+                'depth_near_speed_mps')),
+            depth_invalid_grace_s=float(self._param(
+                'depth_invalid_grace_s')))
+        self.production_p3 = Parkur3StateMachine(**p3_config)
+        self.diagnostic_p3 = Parkur3StateMachine(**p3_config)
+        self.diagnostic_p3_lifecycle = DiagnosticP3Lifecycle(
+            self.diagnostic_p3)
         self.cv_bridge = CvBridge()
 
         self.yaw_pub = self.create_publisher(
@@ -1037,29 +1348,31 @@ class Parkur3GuidanceNode(Node):
             Servo8ColorStatus, str(self._param('servo8_status_topic')),
             self.on_servo8_status, STATE_QOS)
         self.create_subscription(
-            String, str(self._param('yolo_detections_topic')),
+            String, str(self._param('hsv_detections_topic')),
             self.on_detections, COMMAND_QOS)
         self.create_subscription(
             Header, str(self._param('detection_stamp_topic')),
             self.on_detection_stamp, COMMAND_QOS)
-        self.create_subscription(
-            CameraInfo, str(self._param('camera_info_topic')),
-            self.on_camera_info, SENSOR_QOS)
-        depth_qos = QoSProfile(
+        self.camera_info_sub = None
+        self.depth_qos = QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=1,
             durability=QoSDurabilityPolicy.VOLATILE,
         )
-        self.create_subscription(
-            Image, str(self._param('depth_topic')),
-            self.on_depth, depth_qos)
+        self.depth_sub = None
         self.create_subscription(
             MavrosState, str(self._param('mavros_state_topic')),
             self.on_mavros_state, SENSOR_QOS)
         self.create_subscription(
             MissionState, str(self._param('mission_state_topic')),
             self.on_mission_state, STATE_QOS)
+        self.create_subscription(
+            Parkur3FcuFeedback, str(self._param('fcu_feedback_topic')),
+            self.on_fcu_feedback, COMMAND_QOS)
+
+        if self._compute_active():
+            self._set_sensor_subscriptions(True)
 
         status_rate = max(1.0, float(self._param('status_rate_hz')))
         self.create_timer(1.0 / status_rate, self.publish_debug)
@@ -1073,6 +1386,34 @@ class Parkur3GuidanceNode(Node):
 
     def _param(self, name):
         return self.get_parameter(name).value
+
+    def _compute_active(self):
+        return p3_guidance_compute_required(
+            self.mission_state, bool(self._param('simulate_p3_active')))
+
+    def _set_sensor_subscriptions(self, active):
+        """Idempotently own registered depth/camera info only during P3."""
+        if active:
+            if self.camera_info_sub is None:
+                self.camera_info_sub = self.create_subscription(
+                    CameraInfo, str(self._param('camera_info_topic')),
+                    self.on_camera_info, SENSOR_QOS)
+            if self.depth_sub is None:
+                self.depth_sub = self.create_subscription(
+                    Image, str(self._param('depth_topic')),
+                    self.on_depth, self.depth_qos)
+            return
+        if self.camera_info_sub is not None:
+            self.destroy_subscription(self.camera_info_sub)
+            self.camera_info_sub = None
+        if self.depth_sub is not None:
+            self.destroy_subscription(self.depth_sub)
+            self.depth_sub = None
+        self.depth_image = None
+        self.depth_message = None
+        self.depth_time = None
+        self.depth_frames.clear()
+        self._reset_depth_tracking()
 
     def _age(self, stamp):
         if stamp is None:
@@ -1099,10 +1440,23 @@ class Parkur3GuidanceNode(Node):
 
     def on_target_color(self, msg):
         new_color = int(msg.color)
+        if (self.mission_state not in (
+                MissionState.STATE_BOOT, MissionState.STATE_READY) and
+                self.target_color != TargetColor.UNKNOWN and
+                new_color != self.target_color):
+            self.get_logger().warn(
+                'Mission target color is locked; mid-mission change rejected')
+            return
         if new_color != self.target_color:
             self._reset_depth_tracking()
         self.target_color = new_color
         self.target_color_name = COLOR_NAMES.get(self.target_color, 'unknown')
+        self.confirmation.set_required_count(
+            confirmation_count_for_color(
+                self.target_color_name,
+                self._param('target_confirm_count'),
+                self._param('target_black_confirm_count')),
+            reason='target_color_confirmation_count_changed')
 
     def on_servo8_status(self, msg):
         self.servo8_status = msg
@@ -1110,7 +1464,12 @@ class Parkur3GuidanceNode(Node):
 
     def on_detection_stamp(self, msg):
         stamp_ns = stamp_to_ns(msg.stamp)
-        now_s = self.get_clock().now().nanoseconds / 1e9
+        now = self.get_clock().now()
+        now_s = now.nanoseconds / 1e9
+        # This Header is emitted for every processed frame, including
+        # no_detection. Detector liveness must not wait for String pairing.
+        self.hsv_heartbeat_time = now
+        self.hsv_heartbeat_source_stamp_ns = stamp_ns
         pair = self.detection_stamp_matcher.add_stamp(stamp_ns, msg, now_s)
         if pair is not None:
             self._process_detection_pair(pair)
@@ -1158,6 +1517,8 @@ class Parkur3GuidanceNode(Node):
             self.camera_info_time = self.get_clock().now()
 
     def on_depth(self, msg):
+        if not self._compute_active():
+            return
         encoding = str(msg.encoding)
         if encoding.lower() not in ('32fc1', '16uc1', 'mono16'):
             self.get_logger().warn(
@@ -1208,6 +1569,10 @@ class Parkur3GuidanceNode(Node):
         self.mission_state = int(msg.state)
         self.operator_override = bool(msg.operator_override)
         self.emergency = (msg.state == MissionState.STATE_EMERGENCY)
+        self._set_sensor_subscriptions(self._compute_active())
+
+    def on_fcu_feedback(self, msg):
+        self.fcu_feedback = msg
 
     def _select_target(self, detection_fresh):
         if not detection_fresh or self.target_color_name == 'unknown':
@@ -1264,6 +1629,11 @@ class Parkur3GuidanceNode(Node):
         return math.isfinite(fx) and fx > 0.0, 'fallback', fx, self.fallback_width / 2.0
 
     def publish_debug(self):
+        # Preserve lightweight state/safety subscriptions, but avoid all
+        # target/depth/search computation outside the P3 lifecycle.
+        if not self._compute_active():
+            return
+        now_s = self.get_clock().now().nanoseconds / 1e9
         detection_source_age = self._source_age(
             self.detection_source_stamp_ns)
         detection_fresh = (
@@ -1271,6 +1641,14 @@ class Parkur3GuidanceNode(Node):
             detection_source_age <= self.max_detection_source_age and
             self.detection_time is not None and
             self._age(self.detection_time) <= self.detection_timeout)
+        hsv_heartbeat_age = self._age(self.hsv_heartbeat_time)
+        hsv_last_frame_age = self._source_age(
+            self.hsv_heartbeat_source_stamp_ns)
+        hsv_heartbeat_fresh = hsv_heartbeat_is_fresh(
+            hsv_heartbeat_age, hsv_last_frame_age,
+            self.hsv_heartbeat_timeout, detection_fresh=detection_fresh)
+        hsv_precheck_fresh, hsv_stale_elapsed = self.hsv_stale_grace.update(
+            hsv_heartbeat_fresh, now_s)
         servo8_valid = (
             self.servo8_status is not None and self.servo8_status.valid and
             self._age(self.servo8_status_time) <= self.servo8_timeout and
@@ -1280,19 +1658,18 @@ class Parkur3GuidanceNode(Node):
         # gecerliyse rengi biliniyor kabul etmelidir.
         color_known = servo8_valid and self.target_color_name != 'unknown'
         target = self._select_target(detection_fresh and servo8_valid)
+        conflicting_target = select_conflicting_color_detection(
+            self.detections, self.target_color_name, self.target_confidence)
+        if not detection_fresh or not servo8_valid:
+            conflicting_target = None
         camera_valid, camera_source, fx, cx = self._camera_model()
 
         side = 'unknown'
         raw_yaw_error_deg = 0.0
         filtered_yaw_error_deg = 0.0
         if self.enabled and target is not None and camera_valid:
-            offset = target.center_x - cx
-            if offset < -self.center_deadband_px:
-                side = 'left'
-            elif offset > self.center_deadband_px:
-                side = 'right'
-            else:
-                side = 'center'
+            side = target_side_from_center(
+                target.center_x, cx, self.center_deadband_px)
             raw_yaw_error_deg = yaw_error_from_camera(target.center_x, cx, fx)
             self.filtered_yaw_error_deg = filter_yaw(
                 self.filtered_yaw_error_deg,
@@ -1329,19 +1706,27 @@ class Parkur3GuidanceNode(Node):
                     self.detection_source_stamp_ns / 1e9,
                     self.matched_depth_frame.stamp_ns / 1e9)
             else:
-                if target is None:
+                if target is not None and detection_fresh:
+                    # Visual identity and depth confidence are independent
+                    # after acquisition.  Preserve the former; the production
+                    # depth gate below still inhibits forward motion.
+                    self.confirmation.maintain_visual(
+                        target, self.detection_source_stamp_ns / 1e9)
+                elif conflicting_target is not None:
+                    self.confirmation.maintain_visual(
+                        conflicting_target,
+                        self.detection_source_stamp_ns / 1e9)
+                elif target is None:
                     reason = 'no_matching_detection'
+                    self.confirmation.miss(now_s, reason)
                 elif not detection_fresh:
                     reason = 'detection_stale'
-                elif not depth_fresh:
-                    reason = 'depth_unsynced'
-                elif not depth_estimate.valid:
-                    reason = 'depth_invalid'
-                else:
-                    reason = 'depth_sample_count_low'
-                self.confirmation.miss(now_s, reason)
+                    self.confirmation.miss(now_s, reason)
         confirmation_status = self.confirmation.status(now_s)
         confirmation_samples = self.confirmation.recent_samples()
+        visual_lock_valid = effective_visual_lock(confirmation_status)
+        control_target_lock = bool(
+            visual_lock_valid and confirmation_status.depth_consistent)
         simulate_p3_requested = bool(self._param('simulate_p3_active'))
         simulation_allowed, simulation_activation_reason = (
             evaluate_diagnostic_simulation_gate(
@@ -1354,6 +1739,9 @@ class Parkur3GuidanceNode(Node):
                 armed=self.armed,
                 operator_override=self.operator_override,
                 emergency=self.emergency))
+        simulation_started, _simulation_stopped = (
+            self.diagnostic_p3_lifecycle.set_active(
+                simulate_p3_requested, now_s))
         reasons = ['debug_only_no_motion_command']
         if not self.enabled:
             reasons.append('node_disabled')
@@ -1389,8 +1777,12 @@ class Parkur3GuidanceNode(Node):
         debug_states = (
             MissionState.STATE_PARKUR3_PRECHECK,
             MissionState.STATE_PARKUR3_GUIDED_READY,
-            MissionState.STATE_PARKUR3_TRACKING,
-            MissionState.STATE_PARKUR3_TARGET_LOST,
+            MissionState.STATE_PARKUR3_SEARCH,
+            MissionState.STATE_PARKUR3_ALIGN,
+            MissionState.STATE_PARKUR3_ATTACK,
+            MissionState.STATE_PARKUR3_REACQUIRE,
+            MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+            MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
         )
         diagnostic_p3_active = (
             self.mission_state in debug_states or simulation_allowed)
@@ -1408,7 +1800,8 @@ class Parkur3GuidanceNode(Node):
                 confirmation_status.state,
                 detection_fresh and target is not None,
                 depth_fresh and depth_estimate.valid,
-                confirmation_status.depth_consistent,
+                confirmation_status.depth_consistent and
+                confirmation_status.lock_maintenance_valid,
                 confirmation_status.depth_median_m,
                 filtered_yaw_error_deg,
                 self.align_yaw_threshold,
@@ -1423,8 +1816,12 @@ class Parkur3GuidanceNode(Node):
         p3_states = (
             MissionState.STATE_PARKUR3_PRECHECK,
             MissionState.STATE_PARKUR3_GUIDED_READY,
-            MissionState.STATE_PARKUR3_TRACKING,
-            MissionState.STATE_PARKUR3_TARGET_LOST,
+            MissionState.STATE_PARKUR3_SEARCH,
+            MissionState.STATE_PARKUR3_ALIGN,
+            MissionState.STATE_PARKUR3_ATTACK,
+            MissionState.STATE_PARKUR3_REACQUIRE,
+            MissionState.STATE_PARKUR3_TERMINAL_ATTACK,
+            MissionState.STATE_PARKUR3_IMPACT_CONFIRMED,
         )
         real_p3_active = self.mission_state in p3_states
         # Emergency/override must visibly abort an explicitly requested
@@ -1432,7 +1829,6 @@ class Parkur3GuidanceNode(Node):
         rejected_abort = (
             simulate_p3_requested and
             (self.operator_override or self.emergency))
-        p3_active = real_p3_active or simulation_allowed or rejected_abort
         depth_alive = (
             self.depth_time is not None and
             self._age(self.depth_time) <= self.depth_timeout)
@@ -1442,7 +1838,7 @@ class Parkur3GuidanceNode(Node):
             ('servo8_invalid', servo8_valid),
             ('target_color_unknown', color_known),
             ('camera_info_stale', camera_source == 'camera_info'),
-            ('rgb_or_yolo_stale', detection_fresh),
+            ('hsv_detector_stale', hsv_precheck_fresh),
             ('registered_depth_stale', depth_alive),
             ('operator_override', not self.operator_override),
             ('emergency', not self.emergency),
@@ -1452,30 +1848,53 @@ class Parkur3GuidanceNode(Node):
             if not passed:
                 precheck_failures.append(failure)
         precheck_ok = not precheck_failures
-        sim_output = self.simulated_p3.update(
-            now_s=now_s,
-            p3_active=p3_active,
-            precheck_ok=precheck_ok,
-            precheck_reason=';'.join(precheck_failures),
-            confirmation_state=confirmation_status.state,
-            target_present=detection_fresh and target is not None,
-            target_confirmed=confirmation_status.confirmed,
-            depth_fresh_consistent=(
-                depth_fresh and depth_estimate.valid and
-                confirmation_status.depth_consistent),
-            yaw_error_deg=filtered_yaw_error_deg,
-            distance_m=confirmation_status.depth_median_m,
-            align_threshold_deg=self.align_yaw_threshold,
-            final_distance_m=self.final_approach_distance,
-            contact_distance_m=self.contact_distance,
-            base_linear=proposed_linear,
-            base_yaw=proposed_yaw_rate,
-            emergency=self.emergency,
-            operator_override=self.operator_override,
-            mavros_connected=self.mavros_connected)
-        proposed_linear = sim_output.proposed_linear
-        proposed_yaw_rate = sim_output.proposed_yaw
-        controller_state = sim_output.state
+        bbox_area_ratio = (
+            target.area / float(max(1, self.camera_width * self.camera_height))
+            if target is not None else 0.0)
+        pixel_error_x_norm = (
+            (target.center_x - cx) / float(max(1, self.camera_width))
+            if target is not None else 0.0)
+        feedback = self.fcu_feedback
+        actual_heading = (
+            float(feedback.actual_heading_deg)
+            if feedback is not None and feedback.heading_valid else math.nan)
+        abort_reason = (
+            'emergency' if self.emergency else
+            'operator_override' if self.operator_override else
+            'mavros_disconnected' if not self.mavros_connected else '')
+        state_machine = (
+            self.diagnostic_p3
+            if simulate_p3_requested else self.production_p3)
+        if simulation_started:
+            p3_output = self.diagnostic_p3.snapshot(
+                'diagnostic_simulation_started')
+        else:
+            p3_output = state_machine.update(
+                now_s=now_s,
+                active=(simulation_allowed or real_p3_active or
+                        rejected_abort),
+                precheck_ok=precheck_ok,
+                target_detected=bool(detection_fresh and target is not None),
+                target_locked=control_target_lock,
+                yaw_error_deg=filtered_yaw_error_deg,
+                depth_m=(depth_estimate.distance_m
+                         if depth_fresh and depth_estimate.valid else -1.0),
+                bbox_area_ratio=bbox_area_ratio,
+                impact_motion_evidence=bool(
+                    feedback is not None and
+                    feedback.impact_motion_evidence),
+                abort_reason=abort_reason,
+                precheck_failure_reason=(
+                    precheck_failures[0] if precheck_failures else ''),
+                actual_heading_deg=actual_heading,
+                pixel_error_x_norm=pixel_error_x_norm,
+                depth_valid=bool(
+                    depth_fresh and depth_estimate.valid and
+                    confirmation_status.depth_consistent and
+                    confirmation_status.lock_maintenance_valid))
+        proposed_linear = p3_output.forward_mps
+        proposed_yaw_rate = p3_output.yaw_rate_rps
+        controller_state = p3_output.state
 
         real_motion_ready, real_motion_reasons = (
             evaluate_real_motion_readiness(
@@ -1487,7 +1906,7 @@ class Parkur3GuidanceNode(Node):
                 ekf_healthy=False,
                 heading_fresh=False,
                 servo8_valid=servo8_valid,
-                target_confirmed=confirmation_status.confirmed,
+                target_confirmed=control_target_lock,
                 depth_fresh_consistent=(
                     depth_fresh and depth_estimate.valid and
                     confirmation_status.depth_consistent),
@@ -1536,6 +1955,16 @@ class Parkur3GuidanceNode(Node):
         status.target_color_name = self.target_color_name
         status.target_color_known = color_known
         status.detection_fresh = detection_fresh
+        status.hsv_heartbeat_age_ms = float(
+            hsv_heartbeat_age * 1000.0
+            if math.isfinite(hsv_heartbeat_age) else -1.0)
+        status.hsv_heartbeat_fresh = bool(hsv_heartbeat_fresh)
+        status.hsv_last_frame_age_ms = float(
+            hsv_last_frame_age * 1000.0
+            if math.isfinite(hsv_last_frame_age) else -1.0)
+        status.hsv_stale_elapsed_ms = float(hsv_stale_elapsed * 1000.0)
+        status.hsv_freshness_timeout_ms = float(
+            self.hsv_heartbeat_timeout * 1000.0)
         status.target_detected = target is not None
         status.target_side = side
         # Bu alan gercek CameraInfo mesajinin taze/gecerli oldugunu soyler;
@@ -1557,7 +1986,7 @@ class Parkur3GuidanceNode(Node):
             detection_source_age * 1000.0
             if math.isfinite(detection_source_age) else -1.0)
         status.servo8_age_ms = self._age_ms(self.servo8_status_time)
-        status.target_locked = bool(confirmation_status.confirmed)
+        status.target_locked = control_target_lock
         status.detection_confirm_count = int(confirmation_status.count)
         status.detection_miss_count = int(confirmation_status.miss_count)
         status.candidate_class = (
@@ -1590,34 +2019,57 @@ class Parkur3GuidanceNode(Node):
         elif not self.enabled:
             status.abort_reason = 'node_disabled'
         else:
-            status.abort_reason = sim_output.abort_reason
+            status.abort_reason = p3_output.abort_reason
         status.actual_flight_mode = self.flight_mode
         status.actual_armed = self.armed
         status.simulate_p3_active = simulate_p3_requested
         status.simulation_activation_reason = simulation_activation_reason
-        status.simulated_p3_state = sim_output.state
-        status.previous_p3_state = sim_output.previous_state
-        status.p3_transition_reason = sim_output.transition_reason
-        status.would_request_guided = sim_output.would_request_guided
+        status.simulated_p3_state = p3_output.state
+        status.production_p3_state = self.production_p3.state
+        status.controller_state_source = (
+            'diagnostic_simulation' if simulate_p3_requested
+            else 'production')
+        status.previous_p3_state = p3_output.previous_state
+        status.p3_transition_reason = p3_output.reason
+        status.would_request_guided = p3_output.request_guided
         status.guided_request_sent = False
         status.guided_feedback_received = (
             self.flight_mode.upper() == 'GUIDED')
-        status.would_publish_motion = sim_output.would_publish_motion
+        status.would_publish_motion = bool(
+            p3_output.forward_mps or p3_output.yaw_rate_rps)
         status.motion_message_published = False
-        status.would_request_hold = sim_output.would_request_hold
+        status.would_request_hold = p3_output.request_hold
         status.hold_request_sent = False
         status.real_motion_ready = real_motion_ready
         status.real_motion_inhibit_reasons = real_motion_reasons
-        status.search_step_index = int(sim_output.search_step_index)
-        status.search_heading_offset_deg = float(
-            sim_output.search_heading_offset_deg)
-        status.search_settle_remaining_s = float(
-            sim_output.search_settle_remaining_s)
-        status.target_seen_during_search_step = bool(
-            sim_output.target_seen_during_step)
+        status.search_step_index = int(p3_output.search_stage)
+        status.search_heading_offset_deg = 0.0
+        status.search_settle_remaining_s = 0.0
+        status.target_seen_during_search_step = bool(target is not None)
         status.proposed_linear_speed = float(proposed_linear)
         status.proposed_yaw_rate = float(proposed_yaw_rate)
         status.controller_state = controller_state
+        status.bbox_area_ratio = float(bbox_area_ratio)
+        status.pixel_error_x = float(
+            target.center_x - cx if target is not None else 0.0)
+        status.target_age_s = float(
+            detection_source_age if math.isfinite(detection_source_age) else -1.0)
+        status.search_stage = int(p3_output.search_stage)
+        status.search_phase = p3_output.search_phase
+        status.search_reference_heading_deg = float(
+            p3_output.search_reference_heading_deg
+            if math.isfinite(p3_output.search_reference_heading_deg) else -1.0)
+        status.search_target_heading_deg = float(
+            p3_output.search_target_heading_deg
+            if math.isfinite(p3_output.search_target_heading_deg) else -1.0)
+        status.search_advance_distance_m = float(
+            p3_output.search_advance_distance_m)
+        status.search_advance_count = int(p3_output.search_advance_count)
+        status.terminal_attack = bool(p3_output.terminal_attack)
+        status.impact_candidate = bool(p3_output.impact_candidate)
+        status.impact_confirmed = bool(p3_output.impact_confirmed)
+        status.impact_motion_evidence = bool(
+            feedback is not None and feedback.impact_motion_evidence)
         status.mavros_connected = self.mavros_connected
         status.armed = self.armed
         status.flight_mode = self.flight_mode

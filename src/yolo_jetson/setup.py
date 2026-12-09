@@ -23,6 +23,7 @@ setup(
     entry_points={
         'console_scripts': [
             'zed_yolo_node = yolo_jetson.zed_yolo_node:main',
+            'zed_hsv_node = yolo_jetson.zed_yolo_node:main',
         ],
     },
 )

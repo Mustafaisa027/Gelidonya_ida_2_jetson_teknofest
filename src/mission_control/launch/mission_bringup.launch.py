@@ -6,14 +6,14 @@ Tum gorev sistemini tek komutla ayaga kaldirir:
 
   ros2 launch mission_control mission_bringup.launch.py
 
-Baslattigi dugumler:
-  mission_control:  mission_manager, renk alicilari, kamikaze, mission_logger
-  zed_obstacle_map: obstacle_bridge (Parkur-2 BendyRuler beslemesi)
-  yolo_jetson:      zed_yolo  (Parkur-3 tespit)  [use_yolo:=true ise]
+Baslattigi uretim dugumleri:
+  mission_control:  manager, Servo8, P3 guidance/motion adapter, TS recorder
+  zed_obstacle_map: filter, map ve obstacle_bridge (BendyRuler beslemesi)
+  yolo_jetson:      zed_hsv_node (yalniz HSV; model inference yok)
 
 Argumanlar:
   params_file   : parametre yaml yolu
-  use_yolo      : YOLO dugumunu baslat (default true)
+  use_hsv       : HSV dugumunu baslat (default true)
   use_avoidance : obstacle_bridge dugumunu baslat (default true)
   use_servo8_color : Servo 8 renk alicisini baslat (default true)
   use_parkur3_guidance : Parkur 3 salt-okunur guidance debug (default true)
@@ -39,9 +39,9 @@ def generate_launch_description():
         'params_file', default_value=default_params,
         description='Gorev parametre yaml dosyasi'
     )
-    use_yolo = DeclareLaunchArgument(
-        'use_yolo', default_value='true',
-        description='YOLO tespit dugumunu baslat'
+    use_hsv = DeclareLaunchArgument(
+        'use_hsv', default_value='true',
+        description='HSV-only hedef tespit dugumunu baslat'
     )
     use_avoidance = DeclareLaunchArgument(
         'use_avoidance', default_value='true',
@@ -49,7 +49,11 @@ def generate_launch_description():
     )
     use_recording = DeclareLaunchArgument(
         'use_recording', default_value='true',
-        description='Sartname veri teslimi (Dosya 1/2/3) kayit dugumleri'
+        description='Segmentli Parkur2 map ve Parkur3 HSV video kaydi'
+    )
+    use_obstacle_map = DeclareLaunchArgument(
+        'use_obstacle_map', default_value='true',
+        description='OccupancyGrid obstacle map dugumunu baslat'
     )
     use_servo8_color = DeclareLaunchArgument(
         'use_servo8_color', default_value='true',
@@ -66,10 +70,6 @@ def generate_launch_description():
         package='mission_control', executable='mission_manager_node',
         name='mission_manager_node', output='screen', parameters=[params],
     )
-    iha_color = Node(
-        package='mission_control', executable='iha_color_receiver_node',
-        name='iha_color_receiver_node', output='screen', parameters=[params],
-    )
     servo8_color = Node(
         package='mission_control', executable='servo8_color_receiver_node',
         name='servo8_color_receiver_node', output='screen',
@@ -81,17 +81,25 @@ def generate_launch_description():
         name='parkur3_guidance_node', output='screen', parameters=[params],
         condition=IfCondition(LaunchConfiguration('use_parkur3_guidance')),
     )
-    kamikaze = Node(
-        package='mission_control', executable='kamikaze_node',
-        name='kamikaze_node', output='screen', parameters=[params],
+    parkur3_motion_adapter = Node(
+        package='mission_control', executable='parkur3_motion_adapter_node',
+        name='parkur3_motion_adapter_node', output='screen',
+        parameters=[params],
     )
-    blackbox = Node(   # kara kutu: /rosout + FC mesajlari + saglik + ozet
-        package='mission_control', executable='blackbox_node',
-        name='blackbox_node', output='screen', parameters=[params],
+    parkur3_fcu_feedback = Node(
+        package='mission_control', executable='parkur3_fcu_feedback_node',
+        name='parkur3_fcu_feedback_node', output='screen',
+        parameters=[params],
     )
-    logger = Node(
-        package='mission_control', executable='mission_logger_node',
-        name='mission_logger_node', output='screen', parameters=[params],
+    parkur3_readiness = Node(
+        package='mission_control', executable='parkur3_readiness_node',
+        name='parkur3_readiness_node', output='screen', parameters=[params],
+    )
+    ardurover_ekf_adapter = Node(
+        package='ardurover_ekf_adapter',
+        executable='ardurover_ekf_adapter_node',
+        name='ardurover_ekf_adapter_node', output='screen',
+        parameters=[params],
     )
     pointcloud_filter = Node(
         package='zed_obstacle_map', executable='pointcloud_filter_node',
@@ -103,34 +111,33 @@ def generate_launch_description():
         name='obstacle_bridge_node', output='screen', parameters=[params],
         condition=IfCondition(LaunchConfiguration('use_avoidance')),
     )
-    yolo = Node(
-        package='yolo_jetson', executable='zed_yolo_node',
-        name='zed_yolo_node', output='screen', parameters=[params],
-        condition=IfCondition(LaunchConfiguration('use_yolo')),
+    hsv_detector = Node(
+        package='yolo_jetson', executable='zed_hsv_node',
+        name='zed_hsv_node', output='screen', parameters=[params],
+        condition=IfCondition(LaunchConfiguration('use_hsv')),
     )
 
-    # --- Sartname veri teslimi (Dosya 1/2/3) ---
-    telemetry_logger = Node(   # Dosya 2: telemetri CSV
-        package='mission_control', executable='telemetry_logger_node',
-        name='telemetry_logger_node', output='screen', parameters=[params],
-        condition=IfCondition(LaunchConfiguration('use_recording')),
-    )
-    video_recorder = Node(     # Dosya 1: kamera mp4, Dosya 3: harita mp4
+    # Bounded worker queues ile iki onboard MP4 yarış kaydı.
+    video_recorder = Node(
         package='mission_control', executable='video_recorder_node',
         name='video_recorder_node', output='screen', parameters=[params],
         condition=IfCondition(LaunchConfiguration('use_recording')),
     )
-    obstacle_map = Node(       # Dosya 3'un kaynagi (OccupancyGrid)
+    obstacle_map = Node(       # Parkur2 recorder kaynagi (OccupancyGrid)
         package='zed_obstacle_map', executable='obstacle_map_node',
         name='obstacle_map_node', output='screen', parameters=[params],
-        condition=IfCondition(LaunchConfiguration('use_recording')),
+        condition=IfCondition(LaunchConfiguration('use_obstacle_map')),
     )
 
     return LaunchDescription([
-        params_file, use_yolo, use_avoidance, use_recording, use_servo8_color,
+        params_file, use_hsv, use_avoidance, use_recording, use_obstacle_map,
+        use_servo8_color,
         use_parkur3_guidance,
-        mission_manager, iha_color, servo8_color, parkur3_guidance,
-        kamikaze, logger, blackbox,
-        pointcloud_filter, obstacle_bridge, yolo,
-        telemetry_logger, video_recorder, obstacle_map,
+        mission_manager, servo8_color, parkur3_guidance,
+        parkur3_motion_adapter,
+        parkur3_fcu_feedback,
+        ardurover_ekf_adapter,
+        parkur3_readiness,
+        pointcloud_filter, obstacle_bridge, hsv_detector,
+        video_recorder, obstacle_map,
     ])

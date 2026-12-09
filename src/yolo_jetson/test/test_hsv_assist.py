@@ -83,9 +83,9 @@ def test_legacy_detection_text_contract_is_unchanged():
 def test_topics_source_stamp_no_detection_and_safety_contract_remain():
     source = Path(__file__).parents[1] / 'yolo_jetson' / 'zed_yolo_node.py'
     text = source.read_text(encoding='utf-8')
-    assert "'/yolo/detections'" in text
-    assert "'/yolo/detection_stamp'" in text
-    assert "'/yolo/annotated_image'" in text
+    assert "'/hsv/detections'" in text
+    assert "'/hsv/detection_stamp'" in text
+    assert "'/hsv/annotated_image'" in text
     assert "detection_msg.data = 'no_detection'" in text
     assert 'source_header.stamp = msg.header.stamp' in text
     assert text.index('self.detection_stamp_pub.publish(source_header)') < \
